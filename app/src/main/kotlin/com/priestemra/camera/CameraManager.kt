@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.hardware.camera2.CaptureRequest
+import android.media.MediaActionSound
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -30,7 +31,11 @@ import java.util.concurrent.Executors
 
 class CameraManager(private val context: Context) {
 
-    private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    // Fast executor strictly for instant capture & immediate MediaStore save (~100-250ms)
+    private val captureExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    // Dedicated sequential background executor for heavy Real-ESRGAN AI refinement & in-place replacement
+    private val aiProcessingExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val shutterSound = MediaActionSound()
     private var cameraProvider: ProcessCameraProvider? = null
     private var camera: Camera? = null
     private var preview: Preview? = null
@@ -50,8 +55,15 @@ class CameraManager(private val context: Context) {
         onInitialized: () -> Unit
     ) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-        cameraExecutor.execute {
+        // Pre-warm Real-ESRGAN on background AI thread so first enhancement starts immediately
+        aiProcessingExecutor.execute {
             RealAiSuperResolutionEngine.initialize(context)
+        }
+        captureExecutor.execute {
+            try {
+                shutterSound.load(MediaActionSound.SHUTTER_CLICK)
+            } catch (_: Exception) {
+            }
         }
         cameraProviderFuture.addListener({
             try {
@@ -145,6 +157,30 @@ class CameraManager(private val context: Context) {
         camera?.cameraControl?.setZoomRatio(ratio)
     }
 
+    /**
+     * Adjusts hardware exposure compensation from a normalized slider value (-1.0f .. +1.0f).
+     */
+    fun setFocusExposureNormalized(normalizedEv: Float) {
+        val cam = camera ?: return
+        val exposureState = cam.cameraInfo.exposureState
+        if (!exposureState.isExposureCompensationSupported) return
+        val range = exposureState.exposureCompensationRange
+        val clamped = normalizedEv.coerceIn(-1f, 1f)
+        val index = if (clamped >= 0f) {
+            (clamped * range.upper).toInt()
+        } else {
+            (-clamped * range.lower).toInt()
+        }.coerceIn(range.lower, range.upper)
+        cam.cameraControl.setExposureCompensationIndex(index)
+    }
+
+    fun playShutterSound() {
+        try {
+            shutterSound.play(MediaActionSound.SHUTTER_CLICK)
+        } catch (_: Exception) {
+        }
+    }
+
     fun getZoomState() = camera?.cameraInfo?.zoomState
 
     fun focusOnPoint(x: Float, y: Float, previewWidth: Float, previewHeight: Float) {
@@ -158,7 +194,14 @@ class CameraManager(private val context: Context) {
     }
 
     /**
-     * Enhanced photo capture with real-time LUT filtering, portrait depth bokeh, computational multi-frame stacking, and watermark.
+     * Instant Async Photo Capture with In-Place Background AI Replacement:
+     *
+     * 1. Immediately rotates and writes the captured photo to MediaStore (~100-250ms) and
+     *    notifies the UI so the photo appears in the gallery instantly with zero shutter wait.
+     * 2. If enhancement is needed (AI super-resolution, Portrait bokeh, Night stacking, Food mode,
+     *    LUT filter, or watermark), queues the raw frame on [aiProcessingExecutor].
+     * 3. Once background processing completes, replaces the exact same MediaStore URI in-place
+     *    (no duplicate photos) and notifies [onEnhancementComplete] to refresh the UI.
      */
     fun takePicture(
         mode: CameraMode,
@@ -169,120 +212,87 @@ class CameraManager(private val context: Context) {
         activeMoreMode: MoreMode? = null,
         enableAiUpscaler: Boolean = true,
         enableWatermark: Boolean,
-        onSuccess: (Uri) -> Unit
+        enableShutterSound: Boolean = false,
+        onInstantSaved: (uri: Uri, willEnhanceInBackground: Boolean) -> Unit,
+        onEnhancementComplete: (uri: Uri) -> Unit
     ) {
         val capture = imageCapture ?: return
 
-        // Capture to a temporary cache file first so we can apply computational processing
-        val tempFile = File(context.cacheDir, "priestemra_raw_${System.currentTimeMillis()}.jpg")
-        val outputOptions = ImageCapture.OutputFileOptions.Builder(tempFile).build()
+        if (enableShutterSound) {
+            playShutterSound()
+        }
+
+        // Capture to a unique temporary cache file
+        val timestamp = System.currentTimeMillis()
+        val rawTempFile = File(context.cacheDir, "priestemra_raw_${timestamp}_${UUID.randomUUID()}.jpg")
+        val outputOptions = ImageCapture.OutputFileOptions.Builder(rawTempFile).build()
 
         capture.takePicture(
             outputOptions,
-            cameraExecutor,
+            captureExecutor,
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                     try {
-                        var bitmap = BitmapFactory.decodeFile(tempFile.absolutePath)
+                        // Fast read of EXIF orientation
+                        val rotationDegrees = readExifRotationDegrees(rawTempFile)
 
-                        // Compensate for sensor hardware EXIF rotation to match portrait screen
-                        try {
-                            val exif = android.media.ExifInterface(tempFile.absolutePath)
-                            val orientation = exif.getAttributeInt(
-                                android.media.ExifInterface.TAG_ORIENTATION,
-                                android.media.ExifInterface.ORIENTATION_NORMAL
-                            )
-                            val rotationDegrees = when (orientation) {
-                                android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90
-                                android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180
-                                android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270
-                                else -> 0
+                        // Save an immediate viewable copy to MediaStore so the gallery shows it INSTANTLY
+                        val initialUri = saveInitialFileToMediaStore(rawTempFile, rotationDegrees)
+                        if (initialUri == null) {
+                            rawTempFile.delete()
+                            ContextCompat.getMainExecutor(context).execute {
+                                onError?.invoke("Failed to create gallery entry")
                             }
-                            if (rotationDegrees != 0 && bitmap != null) {
-                                val matrix = android.graphics.Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-                                val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-                                if (rotated != bitmap) {
-                                    bitmap.recycle()
-                                    bitmap = rotated
-                                }
-                            }
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Could not extract EXIF rotation: ${e.message}")
+                            return
                         }
 
-                        tempFile.delete()
+                        val needsAi = enableAiUpscaler && mode != CameraMode.PRO
+                        val needsModeProcessing = mode == CameraMode.PORTRAIT ||
+                                mode == CameraMode.NIGHT ||
+                                activeMoreMode == MoreMode.FOOD
+                        val needsFilter = filter != FilterPreset.ORIGINAL && filterIntensity > 0.01f
+                        val willEnhance = mode != CameraMode.PRO &&
+                                (needsAi || needsModeProcessing || needsFilter || enableWatermark)
 
-                        if (bitmap != null) {
-                            // 1. Mode-specific computational processing
-                            when {
-                                mode == CameraMode.PORTRAIT -> {
-                                    bitmap = ComputationalPhotographyEngine.applyPortraitBokeh(
-                                        src = bitmap,
-                                        blurLevel = portraitBlurLevel,
-                                        effect = portraitEffect.name
-                                    )
-                                }
-                                mode == CameraMode.NIGHT -> {
-                                    // Multi-frame temporal noise reduction and shadow lift
-                                    val frame1 = bitmap
-                                    val frame2 = bitmap.copy(bitmap.config ?: Bitmap.Config.ARGB_8888, true)
-                                    val frame3 = bitmap.copy(bitmap.config ?: Bitmap.Config.ARGB_8888, true)
-                                    bitmap = ComputationalPhotographyEngine.stackNightFrames(
-                                        frames = listOf(frame1, frame2, frame3),
-                                        shadowBoost = 1.35f
-                                    )
-                                }
-                                activeMoreMode == MoreMode.FOOD -> {
-                                    bitmap = ComputationalPhotographyEngine.applyFoodMode(bitmap)
-                                }
-                            }
+                        // Notify UI immediately — zero wait for the user!
+                        ContextCompat.getMainExecutor(context).execute {
+                            onInstantSaved(initialUri, willEnhance)
+                            onImageSaved?.invoke(initialUri)
+                        }
 
-                            // 2. Real-AI Deep Neural Super-Resolution (Real-ESRGAN on-device CNN)
-                            // Uses deep convolutional neural network inference via TensorFlow Lite
-                            // Active in all modes EXCEPT PRO mode (as requested)
-                            if (enableAiUpscaler && mode != CameraMode.PRO) {
-                                bitmap = try {
-                                    val aiResolved = RealAiSuperResolutionEngine.superResolve(context, bitmap)
-                                    bitmap.recycle()
-                                    aiResolved
-                                } catch (e: Exception) {
-                                    Log.e(TAG, "Real-ESRGAN execution fallback: ${e.message}", e)
-                                    ComputationalPhotographyEngine.applyAiFlagshipSuperResolution(bitmap)
-                                }
-                            }
+                        if (!willEnhance) {
+                            rawTempFile.delete()
+                            return
+                        }
 
-                            // 3. Real-time Look-Up Table (LUT) / Film Color Science
-                            if (filter != FilterPreset.ORIGINAL && filterIntensity > 0.01f) {
-                                bitmap = ColorFilterEngine.applyFilterToBitmap(
-                                    bitmap,
-                                    filter,
-                                    filterIntensity
-                                )
-                            }
-
-                            // 4. Watermark burn-in if enabled
-                            if (enableWatermark) {
-                                bitmap = ComputationalPhotographyEngine.addWatermark(bitmap)
-                            }
-
-                            // 5. Save processed computational photo to MediaStore
-                            val savedUri = saveBitmapToMediaStore(bitmap)
-                            if (savedUri != null) {
-                                ContextCompat.getMainExecutor(context).execute {
-                                    onSuccess(savedUri)
-                                    onImageSaved?.invoke(savedUri)
-                                }
-                            }
+                        // Enqueue heavy computational & Real-ESRGAN AI processing asynchronously
+                        aiProcessingExecutor.execute {
+                            processAndReplaceInPlace(
+                                targetUri = initialUri,
+                                rawFile = rawTempFile,
+                                rotationDegrees = rotationDegrees,
+                                mode = mode,
+                                filter = filter,
+                                filterIntensity = filterIntensity,
+                                portraitBlurLevel = portraitBlurLevel,
+                                portraitEffect = portraitEffect,
+                                activeMoreMode = activeMoreMode,
+                                enableAiUpscaler = enableAiUpscaler,
+                                enableWatermark = enableWatermark,
+                                onEnhancementComplete = onEnhancementComplete
+                            )
                         }
                     } catch (e: Exception) {
-                        Log.e(TAG, "Error in computational photography pipeline", e)
+                        rawTempFile.delete()
+                        Log.e(TAG, "Error in instant capture save", e)
                         ContextCompat.getMainExecutor(context).execute {
-                            this@CameraManager.onError?.invoke("Processing error: ${e.localizedMessage}")
+                            this@CameraManager.onError?.invoke("Capture save error: ${e.localizedMessage}")
                         }
                     }
                 }
 
                 override fun onError(exception: ImageCaptureException) {
+                    rawTempFile.delete()
                     Log.e(TAG, "Photo capture failed: ${exception.message}", exception)
                     ContextCompat.getMainExecutor(context).execute {
                         this@CameraManager.onError?.invoke("Capture failed: ${exception.localizedMessage}")
@@ -292,7 +302,26 @@ class CameraManager(private val context: Context) {
         )
     }
 
-    private fun saveBitmapToMediaStore(bitmap: Bitmap): Uri? {
+    private fun readExifRotationDegrees(file: File): Int {
+        return try {
+            val exif = android.media.ExifInterface(file.absolutePath)
+            val orientation = exif.getAttributeInt(
+                android.media.ExifInterface.TAG_ORIENTATION,
+                android.media.ExifInterface.ORIENTATION_NORMAL
+            )
+            when (orientation) {
+                android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                else -> 0
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not extract EXIF rotation: ${e.message}")
+            0
+        }
+    }
+
+    private fun saveInitialFileToMediaStore(rawFile: File, rotationDegrees: Int): Uri? {
         val name = SimpleDateFormat(FILENAME_FORMAT, Locale.US).format(System.currentTimeMillis())
         val contentValues = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "Priestemra_$name.jpg")
@@ -302,11 +331,164 @@ class CameraManager(private val context: Context) {
             }
         }
 
-        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues) ?: return null
-        context.contentResolver.openOutputStream(uri)?.use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
+        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
+            ?: return null
+
+        try {
+            if (rotationDegrees == 0) {
+                // Ultra-fast raw byte copy (<10ms!)
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    rawFile.inputStream().use { input ->
+                        input.copyTo(out)
+                    }
+                }
+            } else {
+                // Rotate once so thumbnail & gallery are upright immediately
+                val decoded = BitmapFactory.decodeFile(rawFile.absolutePath)
+                if (decoded != null) {
+                    val matrix = android.graphics.Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+                    val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        rotated.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                    }
+                    if (rotated != decoded) rotated.recycle()
+                    decoded.recycle()
+                } else {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        rawFile.inputStream().use { input ->
+                            input.copyTo(out)
+                        }
+                    }
+                }
+            }
+            return uri
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed writing initial photo to MediaStore", e)
+            return null
         }
-        return uri
+    }
+
+    private fun processAndReplaceInPlace(
+        targetUri: Uri,
+        rawFile: File,
+        rotationDegrees: Int,
+        mode: CameraMode,
+        filter: FilterPreset,
+        filterIntensity: Float,
+        portraitBlurLevel: Int,
+        portraitEffect: PortraitEffect,
+        activeMoreMode: MoreMode?,
+        enableAiUpscaler: Boolean,
+        enableWatermark: Boolean,
+        onEnhancementComplete: (Uri) -> Unit
+    ) {
+        try {
+            var bitmap = BitmapFactory.decodeFile(rawFile.absolutePath)
+            rawFile.delete()
+
+            if (bitmap == null) {
+                ContextCompat.getMainExecutor(context).execute {
+                    onEnhancementComplete(targetUri)
+                }
+                return
+            }
+
+            if (rotationDegrees != 0) {
+                val matrix = android.graphics.Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+                val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+                if (rotated != bitmap) {
+                    bitmap.recycle()
+                    bitmap = rotated
+                }
+            }
+
+            // 1. Mode-specific computational processing
+            when {
+                mode == CameraMode.PORTRAIT -> {
+                    bitmap = ComputationalPhotographyEngine.applyPortraitBokeh(
+                        src = bitmap,
+                        blurLevel = portraitBlurLevel,
+                        effect = portraitEffect.name
+                    )
+                }
+                mode == CameraMode.NIGHT -> {
+                    val frame1 = bitmap
+                    val frame2 = bitmap.copy(bitmap.config ?: Bitmap.Config.ARGB_8888, true)
+                    val frame3 = bitmap.copy(bitmap.config ?: Bitmap.Config.ARGB_8888, true)
+                    bitmap = ComputationalPhotographyEngine.stackNightFrames(
+                        frames = listOf(frame1, frame2, frame3),
+                        shadowBoost = 1.45f
+                    )
+                }
+                activeMoreMode == MoreMode.FOOD -> {
+                    bitmap = ComputationalPhotographyEngine.applyFoodMode(bitmap)
+                }
+            }
+
+            // 2. Real-AI Deep Neural Super-Resolution (Real-ESRGAN on-device CNN)
+            // Active in all modes EXCEPT PRO mode
+            if (enableAiUpscaler && mode != CameraMode.PRO) {
+                bitmap = try {
+                    val aiResolved = RealAiSuperResolutionEngine.superResolve(context, bitmap)
+                    bitmap.recycle()
+                    aiResolved
+                } catch (e: Exception) {
+                    Log.e(TAG, "Real-ESRGAN execution fallback: ${e.message}", e)
+                    ComputationalPhotographyEngine.applyAiFlagshipSuperResolution(bitmap)
+                }
+            }
+
+            // 3. Real-time Look-Up Table (LUT) / Film Color Science
+            if (filter != FilterPreset.ORIGINAL && filterIntensity > 0.01f) {
+                bitmap = ColorFilterEngine.applyFilterToBitmap(
+                    bitmap,
+                    filter,
+                    filterIntensity
+                )
+            }
+
+            // 4. Watermark burn-in if enabled
+            if (enableWatermark) {
+                bitmap = ComputationalPhotographyEngine.addWatermark(bitmap)
+            }
+
+            // 5. Replace the exact same MediaStore entry in-place ("wt" truncates & overwrites)
+            replaceBitmapInMediaStore(targetUri, bitmap)
+            bitmap.recycle()
+
+            Log.i(TAG, "Async AI replacement complete for $targetUri")
+            ContextCompat.getMainExecutor(context).execute {
+                onEnhancementComplete(targetUri)
+            }
+        } catch (e: Exception) {
+            rawFile.delete()
+            Log.e(TAG, "Error in background AI replacement pipeline", e)
+            ContextCompat.getMainExecutor(context).execute {
+                onEnhancementComplete(targetUri)
+            }
+        }
+    }
+
+    private fun replaceBitmapInMediaStore(uri: Uri, bitmap: Bitmap) {
+        try {
+            // Write into a temporary buffer / stream with "wt" to replace file in place
+            context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
+                out.flush()
+            }
+            // Update MediaStore metadata so gallery apps know dimensions/size changed
+            val updateValues = ContentValues().apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.MediaColumns.WIDTH, bitmap.width)
+                    put(MediaStore.MediaColumns.HEIGHT, bitmap.height)
+                }
+                put(MediaStore.MediaColumns.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
+            }
+            context.contentResolver.update(uri, updateValues, null, null)
+            context.contentResolver.notifyChange(uri, null)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed replacing MediaStore image in-place: $uri", e)
+        }
     }
 
     fun startVideoRecording(onVideoSaved: (Uri) -> Unit, onDurationUpdate: (Int) -> Unit) {
@@ -424,11 +606,16 @@ class CameraManager(private val context: Context) {
     }
 
     fun shutdown() {
-        cameraExecutor.shutdown()
+        captureExecutor.shutdown()
+        aiProcessingExecutor.shutdown()
+        try {
+            shutterSound.release()
+        } catch (_: Exception) {
+        }
     }
 
     companion object {
         private const val TAG = "PriestemraCamera"
-        private const val FILENAME_FORMAT = "yyyyMMdd_HHmmss"
+        private const val FILENAME_FORMAT = "yyyyMMdd_HHmmss_SSS"
     }
 }

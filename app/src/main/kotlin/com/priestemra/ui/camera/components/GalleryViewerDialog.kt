@@ -1,7 +1,9 @@
 package com.priestemra.ui.camera.components
 
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -34,12 +36,17 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.priestemra.processing.FilterPreset
 import com.priestemra.ui.theme.*
+import java.util.Locale
 
 @Composable
 fun GalleryViewerDialog(
     mediaUri: Uri,
+    mediaVersion: Int = 0,
+    isEnhancing: Boolean = false,
+    isAiEnhanced: Boolean = false,
     activeFilter: FilterPreset,
     onClose: () -> Unit,
     onDelete: () -> Unit
@@ -50,6 +57,20 @@ fun GalleryViewerDialog(
     var offsetY by remember { mutableStateOf(0f) }
     var showInfoSheet by remember { mutableStateOf(false) }
 
+    // Read real image resolution & file size whenever the photo is updated/enhanced
+    val imageMeta by remember(mediaUri, mediaVersion) {
+        mutableStateOf(readImageMetadata(context, mediaUri))
+    }
+
+    val imageRequest = remember(mediaUri, mediaVersion) {
+        ImageRequest.Builder(context)
+            .data(mediaUri)
+            .memoryCacheKey("${mediaUri}_$mediaVersion")
+            .diskCacheKey("${mediaUri}_$mediaVersion")
+            .crossfade(true)
+            .build()
+    }
+
     Dialog(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -59,9 +80,9 @@ fun GalleryViewerDialog(
                 .fillMaxSize()
                 .background(Color.Black)
         ) {
-            // Main Zoomable Image
+            // Main Zoomable Image (live-refreshes when background AI finishes!)
             AsyncImage(
-                model = mediaUri,
+                model = imageRequest,
                 contentDescription = "Full photo review",
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
@@ -110,7 +131,7 @@ fun GalleryViewerDialog(
                     )
                 }
 
-                // Computational Sensor Badge
+                // Live AI Status Badge
                 Surface(
                     color = SamsungOverlay,
                     shape = RoundedCornerShape(16.dp)
@@ -120,14 +141,26 @@ fun GalleryViewerDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.AutoAwesome,
-                            contentDescription = null,
-                            tint = SamsungYellow,
-                            modifier = Modifier.size(16.dp)
-                        )
+                        if (isEnhancing) {
+                            CircularProgressIndicator(
+                                color = SamsungYellow,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.AutoAwesome,
+                                contentDescription = null,
+                                tint = if (isAiEnhanced) SamsungYellow else SamsungWhite85,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                         Text(
-                            text = "PRIESTEMRA COMPUTATIONAL",
+                            text = when {
+                                isEnhancing -> "ENHANCING WITH AI..."
+                                isAiEnhanced -> "AI ENHANCED"
+                                else -> "PRIESTEMRA COMPUTATIONAL"
+                            },
                             color = SamsungWhite,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
@@ -251,16 +284,68 @@ fun GalleryViewerDialog(
                         )
                         HorizontalDivider(color = SamsungWhite20)
 
-                        DetailRow(label = "Resolution", value = "High-Dynamic Flagship Capture")
+                        DetailRow(label = "Resolution", value = imageMeta.resolution)
+                        DetailRow(label = "File Size", value = imageMeta.sizeText)
+                        DetailRow(
+                            label = "Status",
+                            value = when {
+                                isEnhancing -> "Enhancing in background..."
+                                isAiEnhanced -> "Real-ESRGAN 4x AI Enhanced"
+                                else -> "Captured"
+                            }
+                        )
                         DetailRow(label = "Color Look", value = activeFilter.title)
-                        DetailRow(label = "Pipeline", value = "Temporal Averaging + Mertens Fusion")
                         DetailRow(label = "Location", value = "DCIM/Priestemra")
-                        DetailRow(label = "Engine", value = "Priestemra Computational Sensor 1.0")
+                        DetailRow(label = "Engine", value = "Priestemra Computational Sensor 2.0")
                     }
                 }
             }
         }
     }
+}
+
+private data class ImageMeta(
+    val resolution: String,
+    val sizeText: String
+)
+
+private fun readImageMetadata(context: android.content.Context, uri: Uri): ImageMeta {
+    var width = 0
+    var height = 0
+    var sizeBytes = 0L
+
+    try {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeStream(stream, null, opts)
+            width = opts.outWidth
+            height = opts.outHeight
+        }
+    } catch (_: Exception) {
+    }
+
+    try {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (idx >= 0) sizeBytes = cursor.getLong(idx)
+            }
+        }
+    } catch (_: Exception) {
+    }
+
+    val resStr = if (width > 0 && height > 0) {
+        val mp = (width.toLong() * height.toLong()) / 1_000_000f
+        String.format(Locale.US, "%d × %d (%.1f MP)", width, height, mp)
+    } else {
+        "Flagship Capture"
+    }
+    val sizeStr = if (sizeBytes > 0L) {
+        String.format(Locale.US, "%.2f MB", sizeBytes / (1024f * 1024f))
+    } else {
+        "—"
+    }
+    return ImageMeta(resStr, sizeStr)
 }
 
 @Composable

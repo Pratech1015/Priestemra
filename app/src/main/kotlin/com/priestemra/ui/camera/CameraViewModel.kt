@@ -13,6 +13,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.priestemra.camera.*
 import com.priestemra.processing.FilterPreset
+import com.priestemra.update.UpdateCheckResult
+import com.priestemra.update.UpdateManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -31,6 +33,7 @@ class CameraViewModel : ViewModel(), SensorEventListener {
     private var focusDismissJob: Job? = null
     private var timerJob: Job? = null
     private var nightCaptureJob: Job? = null
+    private var toastDismissJob: Job? = null
     private var sensorManager: SensorManager? = null
     private var accelerometer: Sensor? = null
 
@@ -149,13 +152,118 @@ class CameraViewModel : ViewModel(), SensorEventListener {
         _uiState.update { it.copy(isFrontCamera = nextIsFront) }
     }
 
-    fun onTapToFocus(offset: Offset, previewWidth: Float, previewHeight: Float) {
-        _uiState.update { it.copy(focusRingPosition = offset) }
-        cameraManager?.focusOnPoint(offset.x, offset.y, previewWidth, previewHeight)
+    fun showToast(message: String, durationMs: Long = 1800L) {
+        toastDismissJob?.cancel()
+        _uiState.update { it.copy(statusToast = message) }
+        toastDismissJob = viewModelScope.launch {
+            delay(durationMs)
+            _uiState.update { it.copy(statusToast = null) }
+        }
+    }
 
+    fun checkForUpdates(context: Context, userInitiated: Boolean = false) {
+        if (_uiState.value.isCheckingUpdate) return
+        _uiState.update { it.copy(isCheckingUpdate = true, updateError = null) }
+
+        viewModelScope.launch {
+            when (val result = UpdateManager.checkForUpdates(context)) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    _uiState.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            availableUpdate = result.release,
+                            updateError = null
+                        )
+                    }
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    _uiState.update { it.copy(isCheckingUpdate = false) }
+                    if (userInitiated) {
+                        showToast("You're on the latest version (v${result.currentVersion})", 2200L)
+                    }
+                }
+                is UpdateCheckResult.Error -> {
+                    _uiState.update { it.copy(isCheckingUpdate = false) }
+                    if (userInitiated) {
+                        showToast("Update check failed: ${result.message}", 2500L)
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate(context: Context) {
+        val release = _uiState.value.availableUpdate ?: return
+        if (_uiState.value.isDownloadingUpdate) return
+
+        _uiState.update {
+            it.copy(
+                isDownloadingUpdate = true,
+                updateDownloadProgress = 0f,
+                updateError = null
+            )
+        }
+
+        viewModelScope.launch {
+            val apkFile = UpdateManager.downloadApk(context, release) { progress ->
+                _uiState.update { it.copy(updateDownloadProgress = progress) }
+            }
+
+            if (apkFile != null) {
+                _uiState.update { it.copy(isDownloadingUpdate = false) }
+                val started = UpdateManager.installApk(context, apkFile)
+                if (!started) {
+                    _uiState.update {
+                        it.copy(updateError = "Allow 'Install unknown apps' for Priestemra, then tap Update now again.")
+                    }
+                } else {
+                    _uiState.update { it.copy(availableUpdate = null) }
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isDownloadingUpdate = false,
+                        updateError = "Download failed. Please check your connection and try again."
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        if (!_uiState.value.isDownloadingUpdate) {
+            _uiState.update { it.copy(availableUpdate = null, updateError = null) }
+        }
+    }
+
+    fun onToggleAiMode() {
+        val current = _uiState.value.settings
+        val next = !current.enableAiFlagshipUpscaler
+        _uiState.update {
+            it.copy(settings = current.copy(enableAiFlagshipUpscaler = next))
+        }
+        showToast(if (next) "AI Optimizer ON" else "AI Optimizer OFF", 1200L)
+    }
+
+    fun onTapToFocus(offset: Offset, previewWidth: Float, previewHeight: Float) {
+        _uiState.update { it.copy(focusRingPosition = offset, focusExposureEv = 0f) }
+        cameraManager?.focusOnPoint(offset.x, offset.y, previewWidth, previewHeight)
+        cameraManager?.setFocusExposureNormalized(0f)
+
+        scheduleFocusDismiss()
+    }
+
+    fun onFocusExposureChanged(ev: Float) {
+        val clamped = ev.coerceIn(-1f, 1f)
+        _uiState.update { it.copy(focusExposureEv = clamped) }
+        cameraManager?.setFocusExposureNormalized(clamped)
+        scheduleFocusDismiss()
+    }
+
+    private fun scheduleFocusDismiss() {
         focusDismissJob?.cancel()
         focusDismissJob = viewModelScope.launch {
-            delay(2500)
+            delay(3200)
             _uiState.update { it.copy(focusRingPosition = null) }
         }
     }
@@ -307,14 +415,22 @@ class CameraViewModel : ViewModel(), SensorEventListener {
     }
 
     private fun executeStillCapture() {
-        // Trigger white flash animation
+        val state = _uiState.value
+        val useScreenFlash = state.isFrontCamera && state.flashMode == FlashMode.ON
+
+        // Trigger white shutter flash (or longer warm screen fill-light flash for front selfies)
         viewModelScope.launch {
-            _uiState.update { it.copy(isShutterFlashing = true) }
-            delay(120)
-            _uiState.update { it.copy(isShutterFlashing = false) }
+            if (useScreenFlash) {
+                _uiState.update { it.copy(isScreenFlashActive = true) }
+                delay(280)
+                _uiState.update { it.copy(isScreenFlashActive = false) }
+            } else {
+                _uiState.update { it.copy(isShutterFlashing = true) }
+                delay(90)
+                _uiState.update { it.copy(isShutterFlashing = false) }
+            }
         }
 
-        val state = _uiState.value
         cameraManager?.takePicture(
             mode = state.mode,
             filter = state.selectedFilter,
@@ -323,10 +439,28 @@ class CameraViewModel : ViewModel(), SensorEventListener {
             portraitEffect = state.portraitState.effect,
             activeMoreMode = state.activeMoreMode,
             enableAiUpscaler = state.settings.enableAiFlagshipUpscaler,
-            enableWatermark = state.settings.enableWatermark
-        ) { savedUri ->
-            _uiState.update { it.copy(lastCapturedMediaUri = savedUri) }
-        }
+            enableWatermark = state.settings.enableWatermark,
+            enableShutterSound = state.settings.shutterSound,
+            onInstantSaved = { savedUri, willEnhanceInBackground ->
+                _uiState.update {
+                    it.copy(
+                        lastCapturedMediaUri = savedUri,
+                        mediaVersion = it.mediaVersion + 1,
+                        processingUris = if (willEnhanceInBackground) it.processingUris + savedUri else it.processingUris
+                    )
+                }
+            },
+            onEnhancementComplete = { enhancedUri ->
+                _uiState.update {
+                    it.copy(
+                        processingUris = it.processingUris - enhancedUri,
+                        enhancedUris = it.enhancedUris + enhancedUri,
+                        mediaVersion = it.mediaVersion + 1
+                    )
+                }
+                showToast("AI enhancement ready", 1500L)
+            }
+        )
     }
 
     private fun startNightModeCapture() {

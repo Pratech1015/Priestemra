@@ -3,6 +3,7 @@ package com.priestemra.camera
 import android.net.Uri
 import androidx.compose.ui.geometry.Offset
 import com.priestemra.processing.FilterPreset
+import com.priestemra.update.ReleaseInfo
 
 enum class CameraMode(val displayName: String) {
     PRO("PRO"),
@@ -99,7 +100,12 @@ data class CameraSettings(
     val enableRawDngCopies: Boolean = false,
     val shutterSound: Boolean = false,
     val autoHdr: Boolean = true,
-    val highEfficiencyPictures: Boolean = false
+    val highEfficiencyPictures: Boolean = false,
+    val floatingShutterButton: Boolean = false,
+    val volumeKeyShutter: Boolean = true,
+    val swipeToFlipCamera: Boolean = true,
+    val hapticFeedback: Boolean = true,
+    val autoCheckUpdates: Boolean = true
 )
 
 data class CameraUiState(
@@ -117,8 +123,13 @@ data class CameraUiState(
     val isVideoPaused: Boolean = false,
     val recordingDurationSeconds: Int = 0,
     val isShutterFlashing: Boolean = false,
+    val isScreenFlashActive: Boolean = false,
     val focusRingPosition: Offset? = null,
+    val focusExposureEv: Float = 0f, // -1.0f .. 1.0f for One UI vertical sun slider
     val lastCapturedMediaUri: Uri? = null,
+    val mediaVersion: Int = 0, // Cache-buster incremented when background AI replaces a photo
+    val processingUris: Set<Uri> = emptySet(), // URIs currently being enhanced in the background
+    val enhancedUris: Set<Uri> = emptySet(), // URIs that completed AI enhancement
     val selectedFilter: FilterPreset = FilterPreset.ORIGINAL,
     val filterIntensity: Float = 1.0f,
     val isFilterTrayOpen: Boolean = false,
@@ -133,5 +144,11 @@ data class CameraUiState(
     val activeMoreMode: MoreMode? = null,
     val isBurstCapturing: Boolean = false,
     val burstCount: Int = 0,
-    val errorMessage: String? = null
+    val statusToast: String? = null,
+    val errorMessage: String? = null,
+    val availableUpdate: ReleaseInfo? = null,
+    val isCheckingUpdate: Boolean = false,
+    val isDownloadingUpdate: Boolean = false,
+    val updateDownloadProgress: Float = 0f,
+    val updateError: String? = null
 )

@@ -11,16 +11,24 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.priestemra.camera.CameraMode
 import com.priestemra.ui.theme.*
 
@@ -31,6 +39,9 @@ fun BottomBar(
     isVideoPaused: Boolean = false,
     isFrontCamera: Boolean,
     lastMediaUri: Uri?,
+    mediaVersion: Int = 0,
+    processingCount: Int = 0,
+    enableHaptics: Boolean = true,
     onShutterClick: () -> Unit,
     onSwitchCameraClick: () -> Unit,
     onGalleryClick: () -> Unit,
@@ -40,6 +51,8 @@ fun BottomBar(
     onBurstStop: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     var cameraFlipRotation by remember { mutableStateOf(0f) }
     val animatedRotation by animateFloatAsState(
         targetValue = cameraFlipRotation,
@@ -76,34 +89,74 @@ fun BottomBar(
                 )
             }
         } else {
-            // Left: Gallery Thumbnail (56dp circular)
+            // Left: Gallery Thumbnail (56dp circular) with Samsung AI refinement ring
             Box(
-                modifier = Modifier
-                    .size(56.dp)
-                    .clip(CircleShape)
-                    .background(SamsungOverlay)
-                    .border(2.dp, SamsungWhite40, CircleShape)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onGalleryClick
-                    ),
+                modifier = Modifier.size(62.dp),
                 contentAlignment = Alignment.Center
             ) {
-                if (lastMediaUri != null) {
-                    AsyncImage(
-                        model = lastMediaUri,
-                        contentDescription = "Last captured photo",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
+                if (processingCount > 0) {
+                    CircularProgressIndicator(
+                        color = SamsungYellow,
+                        trackColor = SamsungWhite20,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(62.dp)
                     )
-                } else {
-                    Icon(
-                        imageVector = Icons.Outlined.Image,
-                        contentDescription = "Gallery",
-                        tint = SamsungWhite,
-                        modifier = Modifier.size(26.dp)
-                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(54.dp)
+                        .clip(CircleShape)
+                        .background(SamsungOverlay)
+                        .border(2.dp, if (processingCount > 0) Color.Transparent else SamsungWhite40, CircleShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onGalleryClick
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (lastMediaUri != null) {
+                        val imageRequest = remember(lastMediaUri, mediaVersion) {
+                            ImageRequest.Builder(context)
+                                .data(lastMediaUri)
+                                .memoryCacheKey("${lastMediaUri}_$mediaVersion")
+                                .diskCacheKey("${lastMediaUri}_$mediaVersion")
+                                .crossfade(true)
+                                .build()
+                        }
+                        AsyncImage(
+                            model = imageRequest,
+                            contentDescription = "Last captured photo",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.Image,
+                            contentDescription = "Gallery",
+                            tint = SamsungWhite,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+                }
+
+                if (processingCount > 1) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(SamsungYellow),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "$processingCount",
+                            color = SamsungBlack,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }
@@ -112,7 +165,12 @@ fun BottomBar(
         ShutterButton(
             mode = mode,
             isRecording = isRecording,
-            onShutterClick = onShutterClick,
+            onShutterClick = {
+                if (enableHaptics) {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                }
+                onShutterClick()
+            },
             onBurstStart = onBurstStart,
             onBurstStop = onBurstStop
         )
@@ -149,6 +207,9 @@ fun BottomBar(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                         onClick = {
+                            if (enableHaptics) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
                             cameraFlipRotation += 180f
                             onSwitchCameraClick()
                         }

@@ -7,8 +7,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.*
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,30 +26,52 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.priestemra.MainActivity
 import com.priestemra.camera.AspectRatioMode
 import com.priestemra.camera.CameraManager
 import com.priestemra.camera.CameraMode
 import com.priestemra.processing.FilterPreset
 import com.priestemra.ui.camera.components.*
 import com.priestemra.ui.theme.*
+import kotlin.math.roundToInt
 
 @Composable
 fun CameraScreen(
     viewModel: CameraViewModel = viewModel()
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsState()
+
+    val activity = context as? MainActivity
+    LaunchedEffect(uiState.settings.volumeKeyShutter) {
+        activity?.volumeKeyShutterEnabled = uiState.settings.volumeKeyShutter
+    }
+    LaunchedEffect(activity) {
+        activity?.volumeShutterEvents?.collect {
+            if (uiState.settings.hapticFeedback) {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            }
+            viewModel.onShutterPressed()
+        }
+    }
+
+    var floatingOffsetX by remember { mutableStateOf(80f) }
+    var floatingOffsetY by remember { mutableStateOf(1100f) }
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -60,6 +87,9 @@ fun CameraScreen(
 
     LaunchedEffect(Unit) {
         viewModel.initializeSensors(context)
+        if (uiState.settings.autoCheckUpdates) {
+            viewModel.checkForUpdates(context, userInitiated = false)
+        }
         if (!hasCameraPermission) {
             permissionLauncher.launch(
                 arrayOf(
@@ -147,6 +177,24 @@ fun CameraScreen(
                                 }
                             }
                         }
+                        .pointerInput(uiState.settings.swipeToFlipCamera, uiState.settings.hapticFeedback) {
+                            var totalDrag = 0f
+                            detectVerticalDragGestures(
+                                onDragStart = { totalDrag = 0f },
+                                onDragEnd = {
+                                    if (uiState.settings.swipeToFlipCamera && kotlin.math.abs(totalDrag) > 140f) {
+                                        if (uiState.settings.hapticFeedback) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                        viewModel.onSwitchCamera()
+                                    }
+                                    totalDrag = 0f
+                                },
+                                onVerticalDrag = { _, dragAmount ->
+                                    totalDrag += dragAmount
+                                }
+                            )
+                        }
                         .pointerInput(Unit) {
                             detectTapGestures(
                                 onTap = { offset ->
@@ -163,9 +211,13 @@ fun CameraScreen(
                     tiltDegrees = uiState.horizonTiltDegrees
                 )
 
-                // Focus Ring Indicator
+                // One UI Focus Ring with interactive vertical EV Sun Slider
                 uiState.focusRingPosition?.let { pos ->
-                    FocusRing(position = pos)
+                    FocusRing(
+                        position = pos,
+                        exposureEv = uiState.focusExposureEv,
+                        onExposureChanged = { viewModel.onFocusExposureChanged(it) }
+                    )
                 }
 
                 // Shutter Flash Animation Overlay
@@ -177,7 +229,20 @@ fun CameraScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(Color.White)
+                            .background(Color.White.copy(alpha = 0.85f))
+                    )
+                }
+
+                // Front Camera Warm Screen Fill-Light Flash Overlay
+                AnimatedVisibility(
+                    visible = uiState.isScreenFlashActive,
+                    enter = fadeIn(),
+                    exit = fadeOut()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFFFFF8E8))
                     )
                 }
             }
@@ -313,27 +378,112 @@ fun CameraScreen(
                 }
             }
 
-            // Samsung Scene Optimizer AI Active Badge (Iconic bottom-right sparkle)
-            if (uiState.settings.enableAiFlagshipUpscaler && uiState.mode != CameraMode.PRO && uiState.mode != CameraMode.MORE) {
+            // Samsung Scene Optimizer AI Active Badge (Interactive bottom-right sparkle toggle)
+            if (uiState.mode != CameraMode.PRO && uiState.mode != CameraMode.MORE) {
+                val aiActive = uiState.settings.enableAiFlagshipUpscaler
                 Surface(
-                    color = SamsungOverlay,
+                    color = if (aiActive) SamsungOverlay else SamsungOverlay.copy(alpha = 0.5f),
                     shape = CircleShape,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(bottom = 220.dp, end = 20.dp)
+                        .clip(CircleShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {
+                                if (uiState.settings.hapticFeedback) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                viewModel.onToggleAiMode()
+                            }
+                        )
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(38.dp)
+                            .size(40.dp)
                             .padding(6.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.AutoAwesome,
-                            contentDescription = "AI Mode Active",
-                            tint = SamsungYellow,
+                            contentDescription = "Toggle AI Mode",
+                            tint = if (aiActive) SamsungYellow else SamsungWhite40,
                             modifier = Modifier.size(20.dp)
                         )
+                    }
+                }
+            }
+
+            // One UI Floating Movable Shutter Button
+            if (uiState.settings.floatingShutterButton && uiState.mode != CameraMode.MORE && !uiState.isSettingsOpen) {
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(floatingOffsetX.roundToInt(), floatingOffsetY.roundToInt()) }
+                        .size(64.dp)
+                        .clip(CircleShape)
+                        .background(SamsungWhite.copy(alpha = 0.85f))
+                        .border(2.dp, SamsungBlack.copy(alpha = 0.25f), CircleShape)
+                        .pointerInput(Unit) {
+                            detectDragGestures { change, dragAmount ->
+                                change.consume()
+                                floatingOffsetX = (floatingOffsetX + dragAmount.x).coerceAtLeast(0f)
+                                floatingOffsetY = (floatingOffsetY + dragAmount.y).coerceAtLeast(100f)
+                            }
+                        }
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {
+                                if (uiState.settings.hapticFeedback) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                }
+                                viewModel.onShutterPressed()
+                            }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(CircleShape)
+                            .border(1.5.dp, SamsungBlack.copy(alpha = 0.15f), CircleShape)
+                    )
+                }
+            }
+
+            // Subtle Samsung-style Status Toast Pill (e.g. "AI enhancement ready")
+            AnimatedVisibility(
+                visible = uiState.statusToast != null,
+                enter = fadeIn() + slideInVertically(initialOffsetY = { -it / 2 }),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 112.dp)
+            ) {
+                uiState.statusToast?.let { msg ->
+                    Surface(
+                        color = SamsungOverlay,
+                        shape = RoundedCornerShape(20.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.AutoAwesome,
+                                contentDescription = null,
+                                tint = SamsungYellow,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = msg,
+                                color = SamsungWhite,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
                 }
             }
@@ -406,6 +556,9 @@ fun CameraScreen(
                     isVideoPaused = uiState.isVideoPaused,
                     isFrontCamera = uiState.isFrontCamera,
                     lastMediaUri = uiState.lastCapturedMediaUri,
+                    mediaVersion = uiState.mediaVersion,
+                    processingCount = uiState.processingUris.size,
+                    enableHaptics = uiState.settings.hapticFeedback,
                     onShutterClick = { viewModel.onShutterPressed() },
                     onSwitchCameraClick = { viewModel.onSwitchCamera() },
                     onGalleryClick = { viewModel.openGalleryViewer() },
@@ -441,18 +594,36 @@ fun CameraScreen(
             ) {
                 SettingsScreen(
                     settings = uiState.settings,
+                    isCheckingUpdate = uiState.isCheckingUpdate,
+                    onCheckForUpdates = { viewModel.checkForUpdates(context, userInitiated = true) },
                     onSettingsChanged = { viewModel.onSettingsChanged(it) },
                     onDismiss = { viewModel.toggleSettings() }
                 )
             }
 
+            // Automatic GitHub Update Dialog
+            uiState.availableUpdate?.let { release ->
+                UpdateDialog(
+                    release = release,
+                    isDownloading = uiState.isDownloadingUpdate,
+                    downloadProgress = uiState.updateDownloadProgress,
+                    errorText = uiState.updateError,
+                    onUpdateClick = { viewModel.downloadAndInstallUpdate(context) },
+                    onDismiss = { viewModel.dismissUpdateDialog() }
+                )
+            }
+
             // Fullscreen Gallery / Photo Viewer Dialog
             if (uiState.isGalleryViewerOpen && uiState.lastCapturedMediaUri != null) {
+                val activeUri = uiState.lastCapturedMediaUri!!
                 GalleryViewerDialog(
-                    mediaUri = uiState.lastCapturedMediaUri!!,
+                    mediaUri = activeUri,
+                    mediaVersion = uiState.mediaVersion,
+                    isEnhancing = activeUri in uiState.processingUris,
+                    isAiEnhanced = activeUri in uiState.enhancedUris,
                     activeFilter = uiState.selectedFilter,
                     onClose = { viewModel.closeGalleryViewer() },
-                    onDelete = { viewModel.onDeleteMedia(uiState.lastCapturedMediaUri!!, context) }
+                    onDelete = { viewModel.onDeleteMedia(activeUri, context) }
                 )
             }
         } else {

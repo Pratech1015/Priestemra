@@ -34,6 +34,8 @@ private val OneUiAccent = SamsungYellow
 @Composable
 fun SettingsScreen(
     settings: CameraSettings,
+    isCheckingUpdate: Boolean = false,
+    onCheckForUpdates: () -> Unit = {},
     onSettingsChanged: (CameraSettings) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
@@ -199,16 +201,73 @@ fun SettingsScreen(
                     checked = settings.shutterSound,
                     onCheckedChange = { onSettingsChanged(settings.copy(shutterSound = it)) }
                 )
+
+                OneUiDividerLine()
+
+                OneUiToggleRow(
+                    title = "Haptic feedback",
+                    subtitle = "Subtle vibration when tapping shutter, zoom, or camera flip",
+                    checked = settings.hapticFeedback,
+                    onCheckedChange = { onSettingsChanged(settings.copy(hapticFeedback = it)) }
+                )
             }
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            // SECTION 4: ABOUT PRIESTEMRA
-            OneUiSectionTitle("ABOUT")
+            // SECTION 4: SHOOTING METHODS (ONE UI)
+            OneUiSectionTitle("SHOOTING METHODS")
             OneUiCardContainer {
+                OneUiToggleRow(
+                    title = "Floating Shutter button",
+                    subtitle = "Add an extra movable shutter button anywhere on the viewfinder",
+                    checked = settings.floatingShutterButton,
+                    onCheckedChange = { onSettingsChanged(settings.copy(floatingShutterButton = it)) }
+                )
+
+                OneUiDividerLine()
+
+                OneUiToggleRow(
+                    title = "Press Volume keys to take picture",
+                    subtitle = "Use hardware Volume Up or Volume Down as a camera shutter",
+                    checked = settings.volumeKeyShutter,
+                    onCheckedChange = { onSettingsChanged(settings.copy(volumeKeyShutter = it)) }
+                )
+
+                OneUiDividerLine()
+
+                OneUiToggleRow(
+                    title = "Swipe viewfinder to flip camera",
+                    subtitle = "Swipe up or down on the preview to switch front and rear cameras",
+                    checked = settings.swipeToFlipCamera,
+                    onCheckedChange = { onSettingsChanged(settings.copy(swipeToFlipCamera = it)) }
+                )
+            }
+
+            Spacer(modifier = Modifier.height(20.dp))
+
+            // SECTION 5: ABOUT PRIESTEMRA & UPDATES
+            OneUiSectionTitle("ABOUT & UPDATES")
+            OneUiCardContainer {
+                OneUiToggleRow(
+                    title = "Auto-check for updates",
+                    subtitle = "Automatically check GitHub Releases for newer Priestemra versions",
+                    checked = settings.autoCheckUpdates,
+                    onCheckedChange = { onSettingsChanged(settings.copy(autoCheckUpdates = it)) }
+                )
+
+                OneUiDividerLine()
+
+                OneUiClickableRow(
+                    title = if (isCheckingUpdate) "Checking GitHub…" else "Check for updates",
+                    subtitle = "Download & install the latest signed release directly from GitHub",
+                    onClick = { if (!isCheckingUpdate) onCheckForUpdates() }
+                )
+
+                OneUiDividerLine()
+
                 OneUiClickableRow(
                     title = "About Camera",
-                    subtitle = "Priestemra v1.0.0 (Flagship Build)",
+                    subtitle = "Priestemra v2.0.0 (Flagship Async Build)",
                     onClick = {}
                 )
 
@@ -216,7 +275,7 @@ fun SettingsScreen(
 
                 OneUiClickableRow(
                     title = "Open source licenses",
-                    subtitle = "CameraX, Jetpack Compose, Vulkan NDK",
+                    subtitle = "CameraX, Jetpack Compose, LiteRT / TFLite",
                     onClick = {}
                 )
             }
