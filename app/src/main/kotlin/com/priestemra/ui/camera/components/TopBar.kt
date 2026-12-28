@@ -82,13 +82,14 @@ fun TopBar(
             }
         }
 
-        // Aspect Ratio Button
+        // Aspect Ratio Button (highlighted yellow when tray is open or non-default)
         TopBarIconButton(onClick = onAspectRatioClick) {
             Text(
                 text = aspectRatio.label,
-                color = SamsungWhite,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold
+                color = if (aspectRatio != AspectRatioMode.RATIO_3_4) SamsungYellow else SamsungWhite,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
             )
         }
 

@@ -91,6 +91,13 @@ data class PortraitModeState(
     val effect: PortraitEffect = PortraitEffect.BLUR
 )
 
+data class BackCameraOption(
+    val id: String,
+    val label: String,
+    val detail: String,
+    val focalLengthMm: Float = 0f
+)
+
 data class CameraSettings(
     val enableAiFlagshipUpscaler: Boolean = true,
     val showGridLines: Boolean = true,
@@ -133,7 +140,10 @@ data class CameraUiState(
     val selectedFilter: FilterPreset = FilterPreset.ORIGINAL,
     val filterIntensity: Float = 1.0f,
     val isFilterTrayOpen: Boolean = false,
+    val isAspectRatioTrayOpen: Boolean = false,
     val isSettingsOpen: Boolean = false,
+    val availableBackCameras: List<BackCameraOption> = emptyList(),
+    val selectedBackCameraId: String? = null,
     val settings: CameraSettings = CameraSettings(),
     val horizonTiltDegrees: Float = 0f,
     val histogramData: FloatArray = FloatArray(32) { (it * 3 % 20 + 5) / 25f },

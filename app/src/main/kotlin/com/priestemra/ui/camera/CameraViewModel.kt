@@ -36,10 +36,35 @@ class CameraViewModel : ViewModel(), SensorEventListener {
     private var toastDismissJob: Job? = null
     private var sensorManager: SensorManager? = null
     private var accelerometer: Sensor? = null
+    private var settingsRepository: SettingsRepository? = null
 
     var cameraManager: CameraManager? = null
 
     fun initializeSensors(context: Context) {
+        if (settingsRepository == null) {
+            val repo = SettingsRepository(context.applicationContext)
+            settingsRepository = repo
+            val savedSettings = repo.loadSettings()
+            val savedRatio = repo.loadAspectRatio()
+            val savedFlash = repo.loadFlashMode()
+            val savedTimer = repo.loadTimerSeconds()
+            val savedFilter = repo.loadFilter()
+            val savedIntensity = repo.loadFilterIntensity()
+            val savedBackCamId = repo.loadSelectedBackCameraId()
+            _uiState.update {
+                it.copy(
+                    settings = savedSettings,
+                    aspectRatio = savedRatio,
+                    flashMode = savedFlash,
+                    timerSeconds = savedTimer,
+                    selectedFilter = savedFilter,
+                    filterIntensity = savedIntensity,
+                    selectedBackCameraId = savedBackCamId
+                )
+            }
+        }
+        refreshBackCameras()
+
         if (sensorManager == null) {
             sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
             accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -48,6 +73,33 @@ class CameraViewModel : ViewModel(), SensorEventListener {
             }
         }
         loadLatestMedia(context)
+    }
+
+    fun refreshBackCameras() {
+        val cameras = cameraManager?.getAvailableBackCameras().orEmpty()
+        if (cameras.isNotEmpty()) {
+            _uiState.update { state ->
+                val validId = state.selectedBackCameraId?.takeIf { id -> cameras.any { it.id == id } }
+                    ?: cameras.firstOrNull { it.label.startsWith("Main") }?.id
+                    ?: cameras.first().id
+                state.copy(
+                    availableBackCameras = cameras,
+                    selectedBackCameraId = validId
+                )
+            }
+        }
+    }
+
+    fun onBackCameraSelected(cameraId: String) {
+        _uiState.update {
+            it.copy(
+                selectedBackCameraId = cameraId,
+                isFrontCamera = false
+            )
+        }
+        settingsRepository?.saveSelectedBackCameraId(cameraId)
+        val label = _uiState.value.availableBackCameras.firstOrNull { it.id == cameraId }?.label ?: "Camera $cameraId"
+        showToast("Back lens: $label", 1400L)
     }
 
     fun loadLatestMedia(context: Context) {
@@ -114,6 +166,7 @@ class CameraViewModel : ViewModel(), SensorEventListener {
             FlashMode.ON -> FlashMode.OFF
         }
         _uiState.update { it.copy(flashMode = nextFlash) }
+        settingsRepository?.saveFlashMode(nextFlash)
         cameraManager?.setFlashMode(nextFlash)
     }
 
@@ -125,13 +178,27 @@ class CameraViewModel : ViewModel(), SensorEventListener {
             else -> 0
         }
         _uiState.update { it.copy(timerSeconds = nextTimer) }
+        settingsRepository?.saveTimerSeconds(nextTimer)
     }
 
     fun onAspectRatioToggle() {
-        val modes = AspectRatioMode.values()
-        val currentIndex = modes.indexOf(_uiState.value.aspectRatio)
-        val nextMode = modes[(currentIndex + 1) % modes.size]
-        _uiState.update { it.copy(aspectRatio = nextMode) }
+        _uiState.update {
+            it.copy(
+                isAspectRatioTrayOpen = !it.isAspectRatioTrayOpen,
+                isFilterTrayOpen = false
+            )
+        }
+    }
+
+    fun onAspectRatioSelected(mode: AspectRatioMode) {
+        _uiState.update {
+            it.copy(
+                aspectRatio = mode,
+                isAspectRatioTrayOpen = false
+            )
+        }
+        settingsRepository?.saveAspectRatio(mode)
+        showToast("Ratio: ${mode.label}", 1000L)
     }
 
     fun onZoomSelected(ratio: Float) {
@@ -239,9 +306,11 @@ class CameraViewModel : ViewModel(), SensorEventListener {
     fun onToggleAiMode() {
         val current = _uiState.value.settings
         val next = !current.enableAiFlagshipUpscaler
+        val updated = current.copy(enableAiFlagshipUpscaler = next)
         _uiState.update {
-            it.copy(settings = current.copy(enableAiFlagshipUpscaler = next))
+            it.copy(settings = updated)
         }
+        settingsRepository?.saveSettings(updated)
         showToast(if (next) "AI Optimizer ON" else "AI Optimizer OFF", 1200L)
     }
 
@@ -270,15 +339,22 @@ class CameraViewModel : ViewModel(), SensorEventListener {
 
     // Filter controls
     fun toggleFilterTray() {
-        _uiState.update { it.copy(isFilterTrayOpen = !it.isFilterTrayOpen) }
+        _uiState.update {
+            it.copy(
+                isFilterTrayOpen = !it.isFilterTrayOpen,
+                isAspectRatioTrayOpen = false
+            )
+        }
     }
 
     fun onFilterSelected(preset: FilterPreset) {
         _uiState.update { it.copy(selectedFilter = preset) }
+        settingsRepository?.saveFilter(preset)
     }
 
     fun onFilterIntensityChanged(intensity: Float) {
         _uiState.update { it.copy(filterIntensity = intensity) }
+        settingsRepository?.saveFilterIntensity(intensity)
     }
 
     private var burstJob: Job? = null
@@ -371,6 +447,7 @@ class CameraViewModel : ViewModel(), SensorEventListener {
 
     fun onSettingsChanged(settings: CameraSettings) {
         _uiState.update { it.copy(settings = settings) }
+        settingsRepository?.saveSettings(settings)
     }
 
     fun onShutterPressed() {
@@ -433,6 +510,7 @@ class CameraViewModel : ViewModel(), SensorEventListener {
 
         cameraManager?.takePicture(
             mode = state.mode,
+            aspectRatio = state.aspectRatio,
             filter = state.selectedFilter,
             filterIntensity = state.filterIntensity,
             portraitBlurLevel = state.portraitState.blurLevel,

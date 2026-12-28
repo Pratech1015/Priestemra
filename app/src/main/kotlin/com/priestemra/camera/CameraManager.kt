@@ -4,6 +4,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager as AndroidCameraManager
 import android.hardware.camera2.CaptureRequest
 import android.media.MediaActionSound
 import android.net.Uri
@@ -11,8 +13,12 @@ import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
 import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.core.*
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.*
 import androidx.camera.video.VideoCapture
@@ -46,10 +52,65 @@ class CameraManager(private val context: Context) {
     var onImageSaved: ((Uri) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
 
+    /**
+     * Enumerates all back-facing cameras exposed by Camera2 so users on multi-lens
+     * phones can explicitly pick their preferred rear lens (Ultra-wide, Main, Telephoto, etc.).
+     */
+    fun getAvailableBackCameras(): List<BackCameraOption> {
+        return try {
+            val sysCam = context.getSystemService(Context.CAMERA_SERVICE) as AndroidCameraManager
+            val rawList = mutableListOf<Pair<String, Float>>()
+            for (id in sysCam.cameraIdList) {
+                val chars = sysCam.getCameraCharacteristics(id)
+                val facing = chars.get(CameraCharacteristics.LENS_FACING)
+                if (facing == CameraCharacteristics.LENS_FACING_BACK) {
+                    val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    val focal = focalLengths?.firstOrNull() ?: 0f
+                    rawList.add(id to focal)
+                }
+            }
+            // Sort from widest (smallest focal length) to longest telephoto
+            val sorted = rawList.sortedBy { it.second }
+            if (sorted.isEmpty()) return emptyList()
+
+            val mainFocal = sorted.firstOrNull { it.second in 3.5f..6.5f }?.second
+                ?: sorted[sorted.size / 2].second
+
+            val labelCounts = mutableMapOf<String, Int>()
+            sorted.mapIndexed { idx, (id, focal) ->
+                val baseLabel = when {
+                    focal > 0f && focal < mainFocal * 0.78f -> "Ultra-wide"
+                    focal > 0f && focal > mainFocal * 1.35f -> "Telephoto"
+                    idx == 0 && sorted.size == 1 -> "Main Back"
+                    else -> "Main"
+                }
+                val count = (labelCounts[baseLabel] ?: 0) + 1
+                labelCounts[baseLabel] = count
+                val finalLabel = if (count > 1) "$baseLabel $count" else baseLabel
+                val detail = if (focal > 0f) {
+                    String.format(Locale.US, "ID %s · %.1f mm", id, focal)
+                } else {
+                    "Camera ID $id"
+                }
+                BackCameraOption(
+                    id = id,
+                    label = finalLabel,
+                    detail = detail,
+                    focalLengthMm = focal
+                )
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed enumerating back cameras: ${t.message}")
+            emptyList()
+        }
+    }
+
     fun initialize(
         lifecycleOwner: LifecycleOwner,
         surfaceProvider: Preview.SurfaceProvider,
         isFrontCamera: Boolean,
+        selectedBackCameraId: String? = null,
+        aspectRatio: AspectRatioMode = AspectRatioMode.RATIO_3_4,
         flashMode: FlashMode,
         zoomRatio: Float,
         onInitialized: () -> Unit
@@ -72,6 +133,8 @@ class CameraManager(private val context: Context) {
                     lifecycleOwner = lifecycleOwner,
                     surfaceProvider = surfaceProvider,
                     isFrontCamera = isFrontCamera,
+                    selectedBackCameraId = selectedBackCameraId,
+                    aspectRatio = aspectRatio,
                     flashMode = flashMode,
                     zoomRatio = zoomRatio
                 )
@@ -83,10 +146,13 @@ class CameraManager(private val context: Context) {
         }, ContextCompat.getMainExecutor(context))
     }
 
+    @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
     fun bindCameraUseCases(
         lifecycleOwner: LifecycleOwner,
         surfaceProvider: Preview.SurfaceProvider,
         isFrontCamera: Boolean,
+        selectedBackCameraId: String? = null,
+        aspectRatio: AspectRatioMode = AspectRatioMode.RATIO_3_4,
         flashMode: FlashMode,
         zoomRatio: Float
     ) {
@@ -94,12 +160,39 @@ class CameraManager(private val context: Context) {
 
         val cameraSelector = if (isFrontCamera) {
             CameraSelector.DEFAULT_FRONT_CAMERA
+        } else if (!selectedBackCameraId.isNullOrEmpty()) {
+            CameraSelector.Builder()
+                .addCameraFilter { cameraInfos ->
+                    val matched = cameraInfos.filter { info ->
+                        try {
+                            Camera2CameraInfo.from(info).cameraId == selectedBackCameraId
+                        } catch (_: Throwable) {
+                            false
+                        }
+                    }
+                    matched.ifEmpty {
+                        cameraInfos.filter { it.lensFacing == CameraSelector.LENS_FACING_BACK }
+                    }
+                }
+                .build()
         } else {
             CameraSelector.DEFAULT_BACK_CAMERA
         }
 
+        val ratioStrategy = when (aspectRatio) {
+            AspectRatioMode.RATIO_9_16, AspectRatioMode.RATIO_FULL ->
+                AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+            AspectRatioMode.RATIO_3_4, AspectRatioMode.RATIO_1_1 ->
+                AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+        }
+
+        val previewResolutionSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(ratioStrategy)
+            .build()
+
         // Preview
         preview = Preview.Builder()
+            .setResolutionSelector(previewResolutionSelector)
             .build()
             .also {
                 it.setSurfaceProvider(surfaceProvider)
@@ -112,14 +205,15 @@ class CameraManager(private val context: Context) {
             FlashMode.OFF -> ImageCapture.FLASH_MODE_OFF
         }
 
-        val resolutionSelector = androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
-            .setResolutionStrategy(androidx.camera.core.resolutionselector.ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+        val captureResolutionSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(ratioStrategy)
+            .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
             .build()
 
         imageCapture = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
             .setFlashMode(captureFlashMode)
-            .setResolutionSelector(resolutionSelector)
+            .setResolutionSelector(captureResolutionSelector)
             .build()
 
         // VideoCapture
@@ -140,6 +234,22 @@ class CameraManager(private val context: Context) {
             setZoomRatio(zoomRatio)
         } catch (e: Exception) {
             Log.e(TAG, "Use case binding failed", e)
+            // Safe fallback to default back camera if selected lens failed to bind
+            if (!isFrontCamera && !selectedBackCameraId.isNullOrEmpty()) {
+                try {
+                    provider.unbindAll()
+                    camera = provider.bindToLifecycle(
+                        lifecycleOwner,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        preview,
+                        imageCapture,
+                        videoCapture
+                    )
+                    setZoomRatio(zoomRatio)
+                    return
+                } catch (_: Exception) {
+                }
+            }
             onError?.invoke("Failed to bind camera: ${e.localizedMessage}")
         }
     }
@@ -205,6 +315,7 @@ class CameraManager(private val context: Context) {
      */
     fun takePicture(
         mode: CameraMode,
+        aspectRatio: AspectRatioMode = AspectRatioMode.RATIO_3_4,
         filter: FilterPreset,
         filterIntensity: Float,
         portraitBlurLevel: Int,
@@ -237,7 +348,7 @@ class CameraManager(private val context: Context) {
                         val rotationDegrees = readExifRotationDegrees(rawTempFile)
 
                         // Save an immediate viewable copy to MediaStore so the gallery shows it INSTANTLY
-                        val initialUri = saveInitialFileToMediaStore(rawTempFile, rotationDegrees)
+                        val initialUri = saveInitialFileToMediaStore(rawTempFile, rotationDegrees, aspectRatio)
                         if (initialUri == null) {
                             rawTempFile.delete()
                             ContextCompat.getMainExecutor(context).execute {
@@ -271,6 +382,7 @@ class CameraManager(private val context: Context) {
                                 targetUri = initialUri,
                                 rawFile = rawTempFile,
                                 rotationDegrees = rotationDegrees,
+                                aspectRatio = aspectRatio,
                                 mode = mode,
                                 filter = filter,
                                 filterIntensity = filterIntensity,
@@ -282,11 +394,11 @@ class CameraManager(private val context: Context) {
                                 onEnhancementComplete = onEnhancementComplete
                             )
                         }
-                    } catch (e: Exception) {
+                    } catch (t: Throwable) {
                         rawTempFile.delete()
-                        Log.e(TAG, "Error in instant capture save", e)
+                        Log.e(TAG, "Error in instant capture save", t)
                         ContextCompat.getMainExecutor(context).execute {
-                            this@CameraManager.onError?.invoke("Capture save error: ${e.localizedMessage}")
+                            this@CameraManager.onError?.invoke("Capture save error: ${t.localizedMessage}")
                         }
                     }
                 }
@@ -321,7 +433,61 @@ class CameraManager(private val context: Context) {
         }
     }
 
-    private fun saveInitialFileToMediaStore(rawFile: File, rotationDegrees: Int): Uri? {
+    private fun decodeSafeBitmap(file: File, maxLongEdge: Int = 2560): Bitmap? {
+        return try {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+            val srcMax = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
+            var sampleSize = 1
+            while (srcMax / sampleSize > maxLongEdge * 2) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Safe bitmap decode failed: ${t.message}")
+            null
+        }
+    }
+
+    private fun cropToAspectRatio(bitmap: Bitmap, aspectRatio: AspectRatioMode): Bitmap {
+        val targetRatio = aspectRatio.ratio
+        if (targetRatio <= 0f) return bitmap // FULL: keep sensor frame
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return bitmap
+        val currentRatio = w.toFloat() / h.toFloat()
+        // Already matches closely
+        if (kotlin.math.abs(currentRatio - targetRatio) < 0.02f) return bitmap
+
+        val cropW: Int
+        val cropH: Int
+        if (currentRatio > targetRatio) {
+            cropH = h
+            cropW = (h * targetRatio).toInt().coerceIn(1, w)
+        } else {
+            cropW = w
+            cropH = (w / targetRatio).toInt().coerceIn(1, h)
+        }
+        val x = (w - cropW) / 2
+        val y = (h - cropH) / 2
+        return try {
+            val cropped = Bitmap.createBitmap(bitmap, x, y, cropW, cropH)
+            if (cropped !== bitmap) bitmap.recycle()
+            cropped
+        } catch (t: Throwable) {
+            bitmap
+        }
+    }
+
+    private fun saveInitialFileToMediaStore(
+        rawFile: File,
+        rotationDegrees: Int,
+        aspectRatio: AspectRatioMode
+    ): Uri? {
         val name = SimpleDateFormat(FILENAME_FORMAT, Locale.US).format(System.currentTimeMillis())
         val contentValues = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "Priestemra_$name.jpg")
@@ -335,7 +501,10 @@ class CameraManager(private val context: Context) {
             ?: return null
 
         try {
-            if (rotationDegrees == 0) {
+            val needsCrop = aspectRatio == AspectRatioMode.RATIO_1_1 ||
+                    aspectRatio == AspectRatioMode.RATIO_9_16 ||
+                    aspectRatio == AspectRatioMode.RATIO_3_4
+            if (rotationDegrees == 0 && !needsCrop) {
                 // Ultra-fast raw byte copy (<10ms!)
                 context.contentResolver.openOutputStream(uri)?.use { out ->
                     rawFile.inputStream().use { input ->
@@ -343,15 +512,18 @@ class CameraManager(private val context: Context) {
                     }
                 }
             } else {
-                // Rotate once so thumbnail & gallery are upright immediately
-                val decoded = BitmapFactory.decodeFile(rawFile.absolutePath)
+                var decoded = decodeSafeBitmap(rawFile, maxLongEdge = 3200)
                 if (decoded != null) {
-                    val matrix = android.graphics.Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-                    val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        rotated.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                    if (rotationDegrees != 0) {
+                        val matrix = android.graphics.Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+                        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+                        if (rotated !== decoded) decoded.recycle()
+                        decoded = rotated
                     }
-                    if (rotated != decoded) rotated.recycle()
+                    decoded = cropToAspectRatio(decoded, aspectRatio)
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        decoded.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                    }
                     decoded.recycle()
                 } else {
                     context.contentResolver.openOutputStream(uri)?.use { out ->
@@ -362,8 +534,8 @@ class CameraManager(private val context: Context) {
                 }
             }
             return uri
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed writing initial photo to MediaStore", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed writing initial photo to MediaStore", t)
             return null
         }
     }
@@ -372,6 +544,7 @@ class CameraManager(private val context: Context) {
         targetUri: Uri,
         rawFile: File,
         rotationDegrees: Int,
+        aspectRatio: AspectRatioMode,
         mode: CameraMode,
         filter: FilterPreset,
         filterIntensity: Float,
@@ -383,7 +556,7 @@ class CameraManager(private val context: Context) {
         onEnhancementComplete: (Uri) -> Unit
     ) {
         try {
-            var bitmap = BitmapFactory.decodeFile(rawFile.absolutePath)
+            var bitmap = decodeSafeBitmap(rawFile, maxLongEdge = 2560)
             rawFile.delete()
 
             if (bitmap == null) {
@@ -396,60 +569,96 @@ class CameraManager(private val context: Context) {
             if (rotationDegrees != 0) {
                 val matrix = android.graphics.Matrix().apply { postRotate(rotationDegrees.toFloat()) }
                 val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-                if (rotated != bitmap) {
+                if (rotated !== bitmap) {
                     bitmap.recycle()
                     bitmap = rotated
                 }
             }
 
-            // 1. Mode-specific computational processing
-            when {
-                mode == CameraMode.PORTRAIT -> {
-                    bitmap = ComputationalPhotographyEngine.applyPortraitBokeh(
-                        src = bitmap,
-                        blurLevel = portraitBlurLevel,
-                        effect = portraitEffect.name
-                    )
+            // Apply exact aspect ratio crop so saved image matches live viewfinder
+            bitmap = cropToAspectRatio(bitmap, aspectRatio)
+
+            // 1. Mode-specific computational processing (safe against OOM on large phone sensors)
+            try {
+                when {
+                    mode == CameraMode.PORTRAIT -> {
+                        val processed = ComputationalPhotographyEngine.applyPortraitBokeh(
+                            src = bitmap,
+                            blurLevel = portraitBlurLevel,
+                            effect = portraitEffect.name
+                        )
+                        if (processed !== bitmap) {
+                            bitmap.recycle()
+                            bitmap = processed
+                        }
+                    }
+                    mode == CameraMode.NIGHT -> {
+                        // Safe low-memory night enhancement (avoid copying 3 giant 12MP bitmaps!)
+                        val isCompact = maxOf(bitmap.width, bitmap.height) <= 1600
+                        val processed = if (isCompact) {
+                            val frame2 = bitmap.copy(bitmap.config ?: Bitmap.Config.ARGB_8888, true)
+                            val out = ComputationalPhotographyEngine.stackNightFrames(
+                                frames = listOf(bitmap, frame2),
+                                shadowBoost = 1.45f
+                            )
+                            frame2.recycle()
+                            out
+                        } else {
+                            ComputationalPhotographyEngine.stackNightFrames(
+                                frames = listOf(bitmap),
+                                shadowBoost = 1.45f
+                            )
+                        }
+                        if (processed !== bitmap) {
+                            bitmap.recycle()
+                            bitmap = processed
+                        }
+                    }
+                    activeMoreMode == MoreMode.FOOD -> {
+                        val processed = ComputationalPhotographyEngine.applyFoodMode(bitmap)
+                        if (processed !== bitmap) {
+                            bitmap.recycle()
+                            bitmap = processed
+                        }
+                    }
                 }
-                mode == CameraMode.NIGHT -> {
-                    val frame1 = bitmap
-                    val frame2 = bitmap.copy(bitmap.config ?: Bitmap.Config.ARGB_8888, true)
-                    val frame3 = bitmap.copy(bitmap.config ?: Bitmap.Config.ARGB_8888, true)
-                    bitmap = ComputationalPhotographyEngine.stackNightFrames(
-                        frames = listOf(frame1, frame2, frame3),
-                        shadowBoost = 1.45f
-                    )
-                }
-                activeMoreMode == MoreMode.FOOD -> {
-                    bitmap = ComputationalPhotographyEngine.applyFoodMode(bitmap)
-                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Mode processing skipped safely: ${t.message}", t)
             }
 
-            // 2. Real-AI Deep Neural Super-Resolution (Real-ESRGAN on-device CNN)
+            // 2. Real-AI Deep Neural Super-Resolution / Flagship Enhancement (crash-proof)
             // Active in all modes EXCEPT PRO mode
             if (enableAiUpscaler && mode != CameraMode.PRO) {
                 bitmap = try {
                     val aiResolved = RealAiSuperResolutionEngine.superResolve(context, bitmap)
-                    bitmap.recycle()
+                    if (aiResolved !== bitmap) bitmap.recycle()
                     aiResolved
-                } catch (e: Exception) {
-                    Log.e(TAG, "Real-ESRGAN execution fallback: ${e.message}", e)
-                    ComputationalPhotographyEngine.applyAiFlagshipSuperResolution(bitmap)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Real-ESRGAN execution fallback: ${t.message}", t)
+                    bitmap
                 }
             }
 
             // 3. Real-time Look-Up Table (LUT) / Film Color Science
             if (filter != FilterPreset.ORIGINAL && filterIntensity > 0.01f) {
-                bitmap = ColorFilterEngine.applyFilterToBitmap(
-                    bitmap,
-                    filter,
-                    filterIntensity
-                )
+                try {
+                    val filtered = ColorFilterEngine.applyFilterToBitmap(bitmap, filter, filterIntensity)
+                    if (filtered !== bitmap) bitmap.recycle()
+                    bitmap = filtered
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Filter skipped safely: ${t.message}", t)
+                }
             }
 
             // 4. Watermark burn-in if enabled
             if (enableWatermark) {
-                bitmap = ComputationalPhotographyEngine.addWatermark(bitmap)
+                try {
+                    val watermarked = ComputationalPhotographyEngine.addWatermark(bitmap)
+                    if (watermarked !== bitmap) bitmap.recycle()
+                    bitmap = watermarked
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Watermark skipped safely: ${t.message}", t)
+                }
             }
 
             // 5. Replace the exact same MediaStore entry in-place ("wt" truncates & overwrites)
@@ -460,9 +669,9 @@ class CameraManager(private val context: Context) {
             ContextCompat.getMainExecutor(context).execute {
                 onEnhancementComplete(targetUri)
             }
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             rawFile.delete()
-            Log.e(TAG, "Error in background AI replacement pipeline", e)
+            Log.e(TAG, "Error in background AI replacement pipeline", t)
             ContextCompat.getMainExecutor(context).execute {
                 onEnhancementComplete(targetUri)
             }

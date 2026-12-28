@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.priestemra.camera.BackCameraOption
 import com.priestemra.camera.CameraSettings
 import com.priestemra.ui.theme.*
 
@@ -34,6 +35,9 @@ private val OneUiAccent = SamsungYellow
 @Composable
 fun SettingsScreen(
     settings: CameraSettings,
+    availableBackCameras: List<BackCameraOption> = emptyList(),
+    selectedBackCameraId: String? = null,
+    onBackCameraSelected: (String) -> Unit = {},
     isCheckingUpdate: Boolean = false,
     onCheckForUpdates: () -> Unit = {},
     onSettingsChanged: (CameraSettings) -> Unit,
@@ -134,6 +138,55 @@ fun SettingsScreen(
             }
 
             Spacer(modifier = Modifier.height(20.dp))
+
+            // SECTION 1.5: CAMERA LENSES (shown when phone has multiple rear cameras)
+            if (availableBackCameras.size > 1) {
+                OneUiSectionTitle("BACK CAMERA LENS")
+                OneUiCardContainer {
+                    availableBackCameras.forEachIndexed { index, lens ->
+                        val isSelected = lens.id == selectedBackCameraId
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = { onBackCameraSelected(lens.id) }
+                                )
+                                .padding(horizontal = 20.dp, vertical = 14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = lens.label,
+                                    color = if (isSelected) OneUiAccent else SamsungWhite,
+                                    fontSize = 16.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = lens.detail,
+                                    color = SamsungWhite60,
+                                    fontSize = 13.sp
+                                )
+                            }
+                            RadioButton(
+                                selected = isSelected,
+                                onClick = { onBackCameraSelected(lens.id) },
+                                colors = RadioButtonDefaults.colors(
+                                    selectedColor = OneUiAccent,
+                                    unselectedColor = SamsungWhite40
+                                )
+                            )
+                        }
+                        if (index < availableBackCameras.lastIndex) {
+                            OneUiDividerLine()
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(20.dp))
+            }
 
             // SECTION 2: PICTURES
             OneUiSectionTitle("PICTURES")
@@ -267,7 +320,7 @@ fun SettingsScreen(
 
                 OneUiClickableRow(
                     title = "About Camera",
-                    subtitle = "Priestemra v2.0.0 (Flagship Async Build)",
+                    subtitle = "Priestemra v2.1.0 (Flagship Async Build)",
                     onClick = {}
                 )
 

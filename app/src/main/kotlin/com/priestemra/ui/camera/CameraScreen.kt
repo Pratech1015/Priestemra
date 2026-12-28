@@ -6,6 +6,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.*
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -106,6 +108,10 @@ fun CameraScreen(
         }
     }
 
+    LaunchedEffect(cameraManager) {
+        viewModel.refreshBackCameras()
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             cameraManager.shutdown()
@@ -116,36 +122,57 @@ fun CameraScreen(
     var previewHeight by remember { mutableStateOf(1f) }
     var previewView by remember { mutableStateOf<PreviewView?>(null) }
 
-    LaunchedEffect(uiState.isFrontCamera) {
+    LaunchedEffect(uiState.isFrontCamera, uiState.selectedBackCameraId, uiState.aspectRatio) {
         previewView?.surfaceProvider?.let { surfaceProvider ->
             cameraManager.bindCameraUseCases(
                 lifecycleOwner = lifecycleOwner,
                 surfaceProvider = surfaceProvider,
                 isFrontCamera = uiState.isFrontCamera,
+                selectedBackCameraId = uiState.selectedBackCameraId,
+                aspectRatio = uiState.aspectRatio,
                 flashMode = uiState.flashMode,
                 zoomRatio = uiState.zoomRatio
             )
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(SamsungBlack)
     ) {
         if (hasCameraPermission) {
-            // Viewfinder Container with Aspect Ratio framing
+            val containerW = maxWidth
+            val containerH = maxHeight
+            val targetRatio = uiState.aspectRatio.ratio
+            val (targetW, targetH) = if (targetRatio > 0f) {
+                val widthByHeight = containerH * targetRatio
+                if (widthByHeight <= containerW) {
+                    widthByHeight to containerH
+                } else {
+                    containerW to (containerW / targetRatio)
+                }
+            } else {
+                containerW to containerH
+            }
+            val animatedW by animateDpAsState(
+                targetValue = targetW,
+                animationSpec = tween(durationMillis = 220),
+                label = "ratioW"
+            )
+            val animatedH by animateDpAsState(
+                targetValue = targetH,
+                animationSpec = tween(durationMillis = 220),
+                label = "ratioH"
+            )
+
+            // Viewfinder Container with true dynamic Aspect Ratio framing
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .let { baseModifier ->
-                        if (uiState.aspectRatio.ratio > 0f) {
-                            baseModifier.aspectRatio(uiState.aspectRatio.ratio, matchHeightConstraintsFirst = true)
-                        } else {
-                            baseModifier
-                        }
-                    }
+                    .width(animatedW)
+                    .height(animatedH)
                     .align(Alignment.Center)
+                    .clip(RoundedCornerShape(if (uiState.aspectRatio == AspectRatioMode.RATIO_FULL) 0.dp else 12.dp))
             ) {
                 // Viewfinder PreviewView
                 AndroidView(
@@ -157,6 +184,8 @@ fun CameraScreen(
                                 lifecycleOwner = lifecycleOwner,
                                 surfaceProvider = this.surfaceProvider,
                                 isFrontCamera = uiState.isFrontCamera,
+                                selectedBackCameraId = uiState.selectedBackCameraId,
+                                aspectRatio = uiState.aspectRatio,
                                 flashMode = uiState.flashMode,
                                 zoomRatio = uiState.zoomRatio,
                                 onInitialized = {}
@@ -249,18 +278,69 @@ fun CameraScreen(
 
             // Top Status Bar (Hide when in MORE mode)
             if (uiState.mode != CameraMode.MORE) {
-                TopBar(
-                    flashMode = uiState.flashMode,
-                    timerSeconds = uiState.timerSeconds,
-                    aspectRatio = uiState.aspectRatio,
-                    isFilterActive = uiState.selectedFilter != FilterPreset.ORIGINAL,
-                    onFlashClick = { viewModel.onFlashToggle() },
-                    onTimerClick = { viewModel.onTimerToggle() },
-                    onAspectRatioClick = { viewModel.onAspectRatioToggle() },
-                    onFilterClick = { viewModel.toggleFilterTray() },
-                    onSettingsClick = { viewModel.toggleSettings() },
-                    modifier = Modifier.align(Alignment.TopCenter)
-                )
+                Column(
+                    modifier = Modifier.align(Alignment.TopCenter),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    TopBar(
+                        flashMode = uiState.flashMode,
+                        timerSeconds = uiState.timerSeconds,
+                        aspectRatio = uiState.aspectRatio,
+                        isFilterActive = uiState.selectedFilter != FilterPreset.ORIGINAL,
+                        onFlashClick = { viewModel.onFlashToggle() },
+                        onTimerClick = { viewModel.onTimerToggle() },
+                        onAspectRatioClick = { viewModel.onAspectRatioToggle() },
+                        onFilterClick = { viewModel.toggleFilterTray() },
+                        onSettingsClick = { viewModel.toggleSettings() }
+                    )
+
+                    // Inline One UI Aspect Ratio Selector Strip
+                    AnimatedVisibility(
+                        visible = uiState.isAspectRatioTrayOpen,
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically()
+                    ) {
+                        Surface(
+                            color = SamsungOverlay,
+                            shape = RoundedCornerShape(24.dp),
+                            modifier = Modifier.padding(top = 6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AspectRatioMode.values().forEach { mode ->
+                                    val selected = mode == uiState.aspectRatio
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(if (selected) SamsungYellow else Color.Transparent)
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null,
+                                                onClick = {
+                                                    if (uiState.settings.hapticFeedback) {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    }
+                                                    viewModel.onAspectRatioSelected(mode)
+                                                }
+                                            )
+                                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = mode.label,
+                                            color = if (selected) SamsungBlack else SamsungWhite,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Pro Mode Live Histogram
@@ -540,6 +620,49 @@ fun CameraScreen(
                     else -> {}
                 }
 
+                // Quick Back Camera Lens Selector Strip (only when phone has multiple rear cameras)
+                if (!uiState.isFrontCamera && uiState.availableBackCameras.size > 1 && uiState.mode != CameraMode.MORE) {
+                    Surface(
+                        color = SamsungOverlay,
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            uiState.availableBackCameras.forEach { lens ->
+                                val isSelected = lens.id == uiState.selectedBackCameraId
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(if (isSelected) SamsungYellow else Color.Transparent)
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null,
+                                            onClick = {
+                                                if (uiState.settings.hapticFeedback) {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                }
+                                                viewModel.onBackCameraSelected(lens.id)
+                                            }
+                                        )
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = lens.label,
+                                        color = if (isSelected) SamsungBlack else SamsungWhite85,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Zoom Pills
                 ZoomControls(
                     currentZoom = uiState.zoomRatio,
@@ -594,6 +717,9 @@ fun CameraScreen(
             ) {
                 SettingsScreen(
                     settings = uiState.settings,
+                    availableBackCameras = uiState.availableBackCameras,
+                    selectedBackCameraId = uiState.selectedBackCameraId,
+                    onBackCameraSelected = { viewModel.onBackCameraSelected(it) },
                     isCheckingUpdate = uiState.isCheckingUpdate,
                     onCheckForUpdates = { viewModel.checkForUpdates(context, userInitiated = true) },
                     onSettingsChanged = { viewModel.onSettingsChanged(it) },

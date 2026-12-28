@@ -34,13 +34,17 @@ object RealAiSuperResolutionEngine {
     private const val OUTPUT_TILE_SIZE = TILE_SIZE * UPSCALE_FACTOR // 512
     private const val TILE_OVERLAP = 16 // overlap in input pixels (= 64 in output space)
     private const val OUTPUT_OVERLAP = TILE_OVERLAP * UPSCALE_FACTOR // 64
+    private const val MAX_INPUT_EDGE_FOR_4X_SR = 720 // Above this, sensor is already high-res (avoid 3GB OOM!)
+    private const val MAX_OUTPUT_PIXELS = 10_000_000L // Hard memory safety ceiling (~10 MP)
+    private const val MAX_POST_PROCESS_EDGE = 2560 // Keep IntArray & boxBlur well under ~60MB RAM
 
     private var interpreter: Interpreter? = null
     private var isInitialized = false
+    private var initFailed = false
 
     @Synchronized
     fun initialize(context: Context) {
-        if (isInitialized && interpreter != null) return
+        if ((isInitialized && interpreter != null) || initFailed) return
 
         try {
             val modelBuffer = loadModelFile(context, MODEL_PATH)
@@ -51,8 +55,9 @@ object RealAiSuperResolutionEngine {
             interpreter = Interpreter(modelBuffer, options)
             isInitialized = true
             Log.i(TAG, "Real-ESRGAN neural network loaded successfully.")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to initialize Real-ESRGAN model", e)
+        } catch (t: Throwable) {
+            initFailed = true
+            Log.e(TAG, "Failed to initialize Real-ESRGAN model (will use flagship enhancement fallback)", t)
         }
     }
 
@@ -66,21 +71,73 @@ object RealAiSuperResolutionEngine {
     }
 
     /**
-     * Executes Real-ESRGAN 4x deep neural network super-resolution on the input bitmap.
-     * Uses overlapping tiles with linear blending for seamless output.
-     * Applies flagship post-processing (sharpening, contrast, vibrance) after SR.
+     * Executes memory-safe Real-ESRGAN 4x deep neural network super-resolution on lower-res inputs,
+     * and flagship native-resolution computational enhancement on already high-res phone sensors.
+     * Guaranteed never to throw OOM / crash the app.
      */
     fun superResolve(context: Context, input: Bitmap): Bitmap {
+        val srcW = input.width
+        val srcH = input.height
+        val longEdge = max(srcW, srcH)
+
+        // Real phone sensors capture 12MP–50MP (e.g. 4000x3000). Running 4x SR on those would
+        // allocate 192M pixels (>3GB RAM) and instantly OOM-crash. For already crisp high-res
+        // photos, apply flagship post-processing directly at high resolution instead!
+        if (longEdge > MAX_INPUT_EDGE_FOR_4X_SR) {
+            Log.i(TAG, "Input is already high-res (${srcW}x${srcH}); applying safe flagship enhancement.")
+            return safeFlagshipEnhance(input)
+        }
+
         if (!isInitialized || interpreter == null) {
             initialize(context)
         }
-        val tflite = interpreter ?: return input
+        val tflite = interpreter ?: return safeFlagshipEnhance(input)
 
-        val srcW = input.width
-        val srcH = input.height
         val targetW = srcW * UPSCALE_FACTOR
         val targetH = srcH * UPSCALE_FACTOR
+        if (targetW.toLong() * targetH.toLong() > MAX_OUTPUT_PIXELS) {
+            Log.w(TAG, "Target ${targetW}x${targetH} exceeds safe memory cap; using flagship enhancement.")
+            return safeFlagshipEnhance(input)
+        }
 
+        return try {
+            runTiledRealEsrgan(tflite, input, srcW, srcH, targetW, targetH)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Real-ESRGAN failed safely (${t.javaClass.simpleName}: ${t.message}); falling back.", t)
+            safeFlagshipEnhance(input)
+        }
+    }
+
+    private fun safeFlagshipEnhance(input: Bitmap): Bitmap {
+        return try {
+            val w = input.width
+            val h = input.height
+            val longEdge = max(w, h)
+            val working = if (longEdge > MAX_POST_PROCESS_EDGE) {
+                val scale = MAX_POST_PROCESS_EDGE.toFloat() / longEdge.toFloat()
+                val newW = max(1, (w * scale).roundToInt())
+                val newH = max(1, (h * scale).roundToInt())
+                Bitmap.createScaledBitmap(input, newW, newH, true)
+            } else {
+                input
+            }
+            val enhanced = applyFlagshipPostProcessing(working)
+            if (working !== input) working.recycle()
+            enhanced
+        } catch (t: Throwable) {
+            Log.e(TAG, "Flagship post-processing fallback returned original bitmap", t)
+            input.copy(input.config ?: Bitmap.Config.ARGB_8888, false) ?: input
+        }
+    }
+
+    private fun runTiledRealEsrgan(
+        tflite: Interpreter,
+        input: Bitmap,
+        srcW: Int,
+        srcH: Int,
+        targetW: Int,
+        targetH: Int
+    ): Bitmap {
         Log.i(TAG, "Starting Real-ESRGAN: ${srcW}x${srcH} -> ${targetW}x${targetH}")
         val startTime = System.currentTimeMillis()
 
