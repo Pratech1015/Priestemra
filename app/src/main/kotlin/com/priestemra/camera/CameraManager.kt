@@ -24,6 +24,12 @@ import androidx.camera.video.*
 import androidx.camera.video.VideoCapture
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import com.priestemra.intelligence.CapturePlan
+import com.priestemra.intelligence.DeviceCapabilityProfile
+import com.priestemra.intelligence.DeviceCapabilityProbe
+import com.priestemra.intelligence.ImageIntelligencePlanner
+import com.priestemra.intelligence.ZslSupportMode
+import com.priestemra.lightstack.LightstackEngine
 import com.priestemra.processing.ColorFilterEngine
 import com.priestemra.processing.ComputationalPhotographyEngine
 import com.priestemra.processing.FilterPreset
@@ -39,13 +45,16 @@ class CameraManager(private val context: Context) {
 
     // Fast executor strictly for instant capture & immediate MediaStore save (~100-250ms)
     private val captureExecutor: ExecutorService = Executors.newSingleThreadExecutor()
-    // Dedicated sequential background executor for heavy Real-ESRGAN AI refinement & in-place replacement
+    // Lightweight executor for viewfinder YUV scene analysis & Lightstack rolling ring buffer
+    private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    // Dedicated sequential background executor for Lightstack merge & Real-ESRGAN replacement
     private val aiProcessingExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val shutterSound = MediaActionSound()
     private var cameraProvider: ProcessCameraProvider? = null
     private var camera: Camera? = null
     private var preview: Preview? = null
     private var imageCapture: ImageCapture? = null
+    private var imageAnalysis: ImageAnalysis? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var currentRecording: Recording? = null
 
@@ -222,15 +231,46 @@ class CameraManager(private val context: Context) {
             .build()
         videoCapture = VideoCapture.withOutput(recorder)
 
+        // Lightweight ImageAnalysis for live scene luma + ZSL rolling ring buffer
+        imageAnalysis = ImageAnalysis.Builder()
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
+            .also { analysis ->
+                var lastRingTimeMs = 0L
+                analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                    try {
+                        val now = System.currentTimeMillis()
+                        val storeRing = (now - lastRingTimeMs) >= 180L
+                        if (storeRing) lastRingTimeMs = now
+                        LightstackEngine.ingestAnalysisFrame(imageProxy, storeInRingBuffer = storeRing)
+                    } finally {
+                        imageProxy.close()
+                    }
+                }
+            }
+
         try {
             provider.unbindAll()
-            camera = provider.bindToLifecycle(
-                lifecycleOwner,
-                cameraSelector,
-                preview,
-                imageCapture,
-                videoCapture
-            )
+            try {
+                // Prefer binding all 4 use cases on capable FULL / LEVEL_3 cameras
+                camera = provider.bindToLifecycle(
+                    lifecycleOwner,
+                    cameraSelector,
+                    preview,
+                    imageCapture,
+                    videoCapture,
+                    imageAnalysis
+                )
+            } catch (_: Exception) {
+                // Fallback to 3 use cases on LIMITED cameras that reject 4 concurrent streams
+                camera = provider.bindToLifecycle(
+                    lifecycleOwner,
+                    cameraSelector,
+                    preview,
+                    imageCapture,
+                    videoCapture
+                )
+            }
             setZoomRatio(zoomRatio)
         } catch (e: Exception) {
             Log.e(TAG, "Use case binding failed", e)
@@ -316,6 +356,8 @@ class CameraManager(private val context: Context) {
     fun takePicture(
         mode: CameraMode,
         aspectRatio: AspectRatioMode = AspectRatioMode.RATIO_3_4,
+        zoomRatio: Float = 1.0f,
+        deviceProfile: DeviceCapabilityProfile? = null,
         filter: FilterPreset,
         filterIntensity: Float,
         portraitBlurLevel: Int,
@@ -324,13 +366,32 @@ class CameraManager(private val context: Context) {
         enableAiUpscaler: Boolean = true,
         enableWatermark: Boolean,
         enableShutterSound: Boolean = false,
-        onInstantSaved: (uri: Uri, willEnhanceInBackground: Boolean) -> Unit,
-        onEnhancementComplete: (uri: Uri) -> Unit
+        keepUnenhancedOriginals: Boolean = true,
+        onInstantSaved: (uri: Uri, willEnhanceInBackground: Boolean, originalPath: String?, plan: CapturePlan?) -> Unit,
+        onEnhancementComplete: (uri: Uri, wasAiReconstructed: Boolean, pipelineNote: String?) -> Unit
     ) {
         val capture = imageCapture ?: return
 
         if (enableShutterSound) {
             playShutterSound()
+        }
+
+        // Ask Priestemra Image Intelligence (PII) Planner for this shot's capture & merge plan
+        val profile = deviceProfile ?: DeviceCapabilityProbe.getOrProbe(context, SettingsRepository(context))
+        val plan = ImageIntelligencePlanner.planForShot(
+            profile = profile,
+            mode = mode,
+            activeMoreMode = activeMoreMode,
+            zoomRatio = zoomRatio,
+            sceneLumaNormalized = LightstackEngine.latestSceneLuma,
+            enableAiSetting = enableAiUpscaler,
+            isThermalThrottled = DeviceCapabilityProbe.getCurrentThermalThrottled(context)
+        )
+        // Snapshot sharp recent ring-buffer frames right at shutter press for zero-wait Lightstack merge
+        val ringSnapshots = if (plan.runLightstackMerge && plan.burstFrameCount > 1) {
+            LightstackEngine.snapshotRecentFrames(plan.burstFrameCount - 1)
+        } else {
+            emptyList()
         }
 
         // Capture to a unique temporary cache file
@@ -357,17 +418,25 @@ class CameraManager(private val context: Context) {
                             return
                         }
 
-                        val needsAi = enableAiUpscaler && mode != CameraMode.PRO
+                        val needsAi = plan.runAiReconstruction
+                        val needsLightstack = plan.runLightstackMerge
                         val needsModeProcessing = mode == CameraMode.PORTRAIT ||
                                 mode == CameraMode.NIGHT ||
                                 activeMoreMode == MoreMode.FOOD
                         val needsFilter = filter != FilterPreset.ORIGINAL && filterIntensity > 0.01f
                         val willEnhance = mode != CameraMode.PRO &&
-                                (needsAi || needsModeProcessing || needsFilter || enableWatermark)
+                                (needsAi || needsLightstack || needsModeProcessing || needsFilter || enableWatermark)
+
+                        // Trust rule: Keep an unenhanced original copy for instant Before/After Compare
+                        val savedOriginalPath = if (willEnhance && keepUnenhancedOriginals) {
+                            saveOriginalSnapshotCopy(rawTempFile, rotationDegrees, aspectRatio, timestamp)
+                        } else {
+                            null
+                        }
 
                         // Notify UI immediately — zero wait for the user!
                         ContextCompat.getMainExecutor(context).execute {
-                            onInstantSaved(initialUri, willEnhance)
+                            onInstantSaved(initialUri, willEnhance, savedOriginalPath, plan)
                             onImageSaved?.invoke(initialUri)
                         }
 
@@ -376,7 +445,7 @@ class CameraManager(private val context: Context) {
                             return
                         }
 
-                        // Enqueue heavy computational & Real-ESRGAN AI processing asynchronously
+                        // Enqueue heavy Lightstack merge & Real-ESRGAN AI processing asynchronously
                         aiProcessingExecutor.execute {
                             processAndReplaceInPlace(
                                 targetUri = initialUri,
@@ -384,12 +453,13 @@ class CameraManager(private val context: Context) {
                                 rotationDegrees = rotationDegrees,
                                 aspectRatio = aspectRatio,
                                 mode = mode,
+                                plan = plan,
+                                secondaryRingFrames = ringSnapshots,
                                 filter = filter,
                                 filterIntensity = filterIntensity,
                                 portraitBlurLevel = portraitBlurLevel,
                                 portraitEffect = portraitEffect,
                                 activeMoreMode = activeMoreMode,
-                                enableAiUpscaler = enableAiUpscaler,
                                 enableWatermark = enableWatermark,
                                 onEnhancementComplete = onEnhancementComplete
                             )
@@ -540,20 +610,53 @@ class CameraManager(private val context: Context) {
         }
     }
 
+    private fun saveOriginalSnapshotCopy(
+        rawFile: File,
+        rotationDegrees: Int,
+        aspectRatio: AspectRatioMode,
+        timestamp: Long
+    ): String? {
+        return try {
+            val origDir = File(context.filesDir, "originals").apply { mkdirs() }
+            // Keep originals bounded to latest 15 captures to respect device storage
+            val existing = origDir.listFiles()?.sortedByDescending { it.lastModified() }.orEmpty()
+            existing.drop(14).forEach { it.delete() }
+
+            val outFile = File(origDir, "orig_$timestamp.jpg")
+            var decoded = decodeSafeBitmap(rawFile, maxLongEdge = 2048) ?: return null
+            if (rotationDegrees != 0) {
+                val matrix = android.graphics.Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+                val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+                if (rotated !== decoded) decoded.recycle()
+                decoded = rotated
+            }
+            decoded = cropToAspectRatio(decoded, aspectRatio)
+            FileOutputStream(outFile).use { out ->
+                decoded.compress(Bitmap.CompressFormat.JPEG, 92, out)
+            }
+            decoded.recycle()
+            outFile.absolutePath
+        } catch (t: Throwable) {
+            Log.w(TAG, "Could not save original snapshot: ${t.message}")
+            null
+        }
+    }
+
     private fun processAndReplaceInPlace(
         targetUri: Uri,
         rawFile: File,
         rotationDegrees: Int,
         aspectRatio: AspectRatioMode,
         mode: CameraMode,
+        plan: CapturePlan,
+        secondaryRingFrames: List<com.priestemra.lightstack.BufferedFrame>,
         filter: FilterPreset,
         filterIntensity: Float,
         portraitBlurLevel: Int,
         portraitEffect: PortraitEffect,
         activeMoreMode: MoreMode?,
-        enableAiUpscaler: Boolean,
         enableWatermark: Boolean,
-        onEnhancementComplete: (Uri) -> Unit
+        onEnhancementComplete: (uri: Uri, wasAiReconstructed: Boolean, pipelineNote: String?) -> Unit
     ) {
         try {
             var bitmap = decodeSafeBitmap(rawFile, maxLongEdge = 2560)
@@ -561,7 +664,7 @@ class CameraManager(private val context: Context) {
 
             if (bitmap == null) {
                 ContextCompat.getMainExecutor(context).execute {
-                    onEnhancementComplete(targetUri)
+                    onEnhancementComplete(targetUri, false, plan.planSummary)
                 }
                 return
             }
@@ -578,7 +681,37 @@ class CameraManager(private val context: Context) {
             // Apply exact aspect ratio crop so saved image matches live viewfinder
             bitmap = cropToAspectRatio(bitmap, aspectRatio)
 
-            // 1. Mode-specific computational processing (safe against OOM on large phone sensors)
+            var wasAiReconstructed = false
+            var pipelineDetail = plan.planSummary
+
+            // 1. Lightstack Motion-Aware Multi-Frame Merge (with ZSL ring buffer frames if available)
+            if (plan.runLightstackMerge) {
+                try {
+                    val decodedSecondaries = secondaryRingFrames.mapNotNull { frame ->
+                        try {
+                            val raw = BitmapFactory.decodeByteArray(frame.jpegBytes, 0, frame.jpegBytes.size)
+                            raw?.let { cropToAspectRatio(it, aspectRatio) }
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    }
+                    val mergeResult = LightstackEngine.mergeWithReference(
+                        reference = bitmap,
+                        secondaryFrames = decodedSecondaries,
+                        isNightScene = mode == CameraMode.NIGHT
+                    )
+                    decodedSecondaries.forEach { if (!it.isRecycled) it.recycle() }
+                    if (mergeResult.bitmap !== bitmap) {
+                        bitmap.recycle()
+                        bitmap = mergeResult.bitmap
+                    }
+                    pipelineDetail = "Lightstack ${mergeResult.mergedFrameCount}f · ${plan.deviceTier.label}"
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Lightstack merge fallback: ${t.message}", t)
+                }
+            }
+
+            // 2. Mode-specific computational processing (safe against OOM on large phone sensors)
             try {
                 when {
                     mode == CameraMode.PORTRAIT -> {
@@ -593,22 +726,10 @@ class CameraManager(private val context: Context) {
                         }
                     }
                     mode == CameraMode.NIGHT -> {
-                        // Safe low-memory night enhancement (avoid copying 3 giant 12MP bitmaps!)
-                        val isCompact = maxOf(bitmap.width, bitmap.height) <= 1600
-                        val processed = if (isCompact) {
-                            val frame2 = bitmap.copy(bitmap.config ?: Bitmap.Config.ARGB_8888, true)
-                            val out = ComputationalPhotographyEngine.stackNightFrames(
-                                frames = listOf(bitmap, frame2),
-                                shadowBoost = 1.45f
-                            )
-                            frame2.recycle()
-                            out
-                        } else {
-                            ComputationalPhotographyEngine.stackNightFrames(
-                                frames = listOf(bitmap),
-                                shadowBoost = 1.45f
-                            )
-                        }
+                        val processed = ComputationalPhotographyEngine.stackNightFrames(
+                            frames = listOf(bitmap),
+                            shadowBoost = 1.35f
+                        )
                         if (processed !== bitmap) {
                             bitmap.recycle()
                             bitmap = processed
@@ -626,31 +747,39 @@ class CameraManager(private val context: Context) {
                 Log.e(TAG, "Mode processing skipped safely: ${t.message}", t)
             }
 
-            // 2. Real-AI Deep Neural Super-Resolution / Flagship Enhancement (crash-proof)
-            // Active in all modes EXCEPT PRO mode
-            if (enableAiUpscaler && mode != CameraMode.PRO) {
-                bitmap = try {
-                    val aiResolved = RealAiSuperResolutionEngine.superResolve(context, bitmap)
-                    if (aiResolved !== bitmap) bitmap.recycle()
-                    aiResolved
+            // 3. Budgeted Real-ESRGAN AI Reconstruction (crops/compact sensors) + Flagship Detail
+            if (plan.runAiReconstruction && mode != CameraMode.PRO) {
+                try {
+                    val (resolved, reconstructed) = RealAiSuperResolutionEngine.superResolveWithMeta(
+                        context = context,
+                        input = bitmap,
+                        maxInputEdge = plan.aiMaxInputEdgePx,
+                        timeBudgetMs = plan.aiTimeBudgetMs,
+                        blendStrength = plan.aiBlendStrength
+                    )
+                    if (resolved !== bitmap) bitmap.recycle()
+                    bitmap = resolved
+                    wasAiReconstructed = reconstructed
+                    if (wasAiReconstructed) {
+                        pipelineDetail = "$pipelineDetail · AI Reconstructed"
+                    }
                 } catch (t: Throwable) {
-                    Log.e(TAG, "Real-ESRGAN execution fallback: ${t.message}", t)
-                    bitmap
+                    Log.e(TAG, "AI detail stage fallback: ${t.message}", t)
                 }
             }
 
-            // 3. Real-time Look-Up Table (LUT) / Film Color Science
+            // 4. Looks 2.0 Color Science
             if (filter != FilterPreset.ORIGINAL && filterIntensity > 0.01f) {
                 try {
                     val filtered = ColorFilterEngine.applyFilterToBitmap(bitmap, filter, filterIntensity)
                     if (filtered !== bitmap) bitmap.recycle()
                     bitmap = filtered
                 } catch (t: Throwable) {
-                    Log.e(TAG, "Filter skipped safely: ${t.message}", t)
+                    Log.e(TAG, "Look filter skipped safely: ${t.message}", t)
                 }
             }
 
-            // 4. Watermark burn-in if enabled
+            // 5. Watermark burn-in if enabled
             if (enableWatermark) {
                 try {
                     val watermarked = ComputationalPhotographyEngine.addWatermark(bitmap)
@@ -661,30 +790,57 @@ class CameraManager(private val context: Context) {
                 }
             }
 
-            // 5. Replace the exact same MediaStore entry in-place ("wt" truncates & overwrites)
-            replaceBitmapInMediaStore(targetUri, bitmap)
+            // 6. Replace the exact same MediaStore entry in-place ("wt") and mark AI Reconstructed EXIF if applicable
+            replaceBitmapInMediaStore(targetUri, bitmap, wasAiReconstructed, pipelineDetail)
             bitmap.recycle()
 
-            Log.i(TAG, "Async AI replacement complete for $targetUri")
+            Log.i(TAG, "Async Lightstack replacement complete for $targetUri ($pipelineDetail)")
             ContextCompat.getMainExecutor(context).execute {
-                onEnhancementComplete(targetUri)
+                onEnhancementComplete(targetUri, wasAiReconstructed, pipelineDetail)
             }
         } catch (t: Throwable) {
             rawFile.delete()
-            Log.e(TAG, "Error in background AI replacement pipeline", t)
+            Log.e(TAG, "Error in background Lightstack pipeline", t)
             ContextCompat.getMainExecutor(context).execute {
-                onEnhancementComplete(targetUri)
+                onEnhancementComplete(targetUri, false, plan.planSummary)
             }
         }
     }
 
-    private fun replaceBitmapInMediaStore(uri: Uri, bitmap: Bitmap) {
+    private fun replaceBitmapInMediaStore(
+        uri: Uri,
+        bitmap: Bitmap,
+        wasAiReconstructed: Boolean = false,
+        pipelineDetail: String = ""
+    ) {
         try {
-            // Write into a temporary buffer / stream with "wt" to replace file in place
-            context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+            // Write into a cache JPEG first so we can stamp EXIF metadata cleanly before copying in-place
+            val staged = File(context.cacheDir, "priestemra_stage_${System.currentTimeMillis()}.jpg")
+            FileOutputStream(staged).use { out ->
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
                 out.flush()
             }
+            if (wasAiReconstructed || pipelineDetail.isNotEmpty()) {
+                try {
+                    val exif = android.media.ExifInterface(staged.absolutePath)
+                    val tagText = if (wasAiReconstructed) {
+                        "Priestemra Lightstack · AI Reconstructed ($pipelineDetail)"
+                    } else {
+                        "Priestemra Lightstack ($pipelineDetail)"
+                    }
+                    exif.setAttribute(android.media.ExifInterface.TAG_USER_COMMENT, tagText)
+                    exif.setAttribute(android.media.ExifInterface.TAG_IMAGE_DESCRIPTION, tagText)
+                    exif.saveAttributes()
+                } catch (_: Throwable) {
+                }
+            }
+
+            context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                staged.inputStream().use { input -> input.copyTo(out) }
+                out.flush()
+            }
+            staged.delete()
+
             // Update MediaStore metadata so gallery apps know dimensions/size changed
             val updateValues = ContentValues().apply {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -695,8 +851,8 @@ class CameraManager(private val context: Context) {
             }
             context.contentResolver.update(uri, updateValues, null, null)
             context.contentResolver.notifyChange(uri, null)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed replacing MediaStore image in-place: $uri", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed replacing MediaStore image in-place: $uri", t)
         }
     }
 
@@ -816,7 +972,9 @@ class CameraManager(private val context: Context) {
 
     fun shutdown() {
         captureExecutor.shutdown()
+        analysisExecutor.shutdown()
         aiProcessingExecutor.shutdown()
+        LightstackEngine.clearRingBuffer()
         try {
             shutterSound.release()
         } catch (_: Exception) {

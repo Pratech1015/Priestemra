@@ -2,6 +2,7 @@ package com.priestemra.camera
 
 import android.net.Uri
 import androidx.compose.ui.geometry.Offset
+import com.priestemra.intelligence.DeviceCapabilityProfile
 import com.priestemra.processing.FilterPreset
 import com.priestemra.update.ReleaseInfo
 
@@ -112,7 +113,8 @@ data class CameraSettings(
     val volumeKeyShutter: Boolean = true,
     val swipeToFlipCamera: Boolean = true,
     val hapticFeedback: Boolean = true,
-    val autoCheckUpdates: Boolean = true
+    val autoCheckUpdates: Boolean = true,
+    val keepUnenhancedOriginals: Boolean = true
 )
 
 data class CameraUiState(
@@ -136,14 +138,20 @@ data class CameraUiState(
     val lastCapturedMediaUri: Uri? = null,
     val mediaVersion: Int = 0, // Cache-buster incremented when background AI replaces a photo
     val processingUris: Set<Uri> = emptySet(), // URIs currently being enhanced in the background
-    val enhancedUris: Set<Uri> = emptySet(), // URIs that completed AI enhancement
+    val enhancedUris: Set<Uri> = emptySet(), // URIs that completed Lightstack / enhancement
+    val aiReconstructedUris: Set<Uri> = emptySet(), // URIs where Real-ESRGAN reconstructed zoomed/low-res detail
+    val originalPathByUri: Map<Uri, String> = emptyMap(), // Stored unenhanced originals for instant Before/After Compare
+    val lastPipelineNote: String? = null,
     val selectedFilter: FilterPreset = FilterPreset.ORIGINAL,
     val filterIntensity: Float = 1.0f,
+    val customLookVersion: Int = 0,
     val isFilterTrayOpen: Boolean = false,
     val isAspectRatioTrayOpen: Boolean = false,
     val isSettingsOpen: Boolean = false,
     val availableBackCameras: List<BackCameraOption> = emptyList(),
     val selectedBackCameraId: String? = null,
+    val deviceProfile: DeviceCapabilityProfile? = null,
+    val isHoldStillActive: Boolean = false,
     val settings: CameraSettings = CameraSettings(),
     val horizonTiltDegrees: Float = 0f,
     val histogramData: FloatArray = FloatArray(32) { (it * 3 % 20 + 5) / 25f },

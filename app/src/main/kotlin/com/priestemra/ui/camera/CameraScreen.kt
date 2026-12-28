@@ -576,7 +576,7 @@ fun CameraScreen(
                     .navigationBarsPadding(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Real-Time Filter Tray
+                // Real-Time Filter / Looks Tray with Intensity & Photo Match
                 AnimatedVisibility(
                     visible = uiState.isFilterTrayOpen,
                     enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
@@ -586,7 +586,8 @@ fun CameraScreen(
                         selectedFilter = uiState.selectedFilter,
                         intensity = uiState.filterIntensity,
                         onFilterSelected = { viewModel.onFilterSelected(it) },
-                        onIntensityChanged = { viewModel.onFilterIntensityChanged(it) }
+                        onIntensityChanged = { viewModel.onFilterIntensityChanged(it) },
+                        onPickPhotoForLook = { uri -> viewModel.onExtractCustomLookFromUri(context, uri) }
                     )
                 }
 
@@ -618,6 +619,21 @@ fun CameraScreen(
                         Spacer(modifier = Modifier.height(10.dp))
                     }
                     else -> {}
+                }
+
+                // Always-visible One-Swipe Looks Strip (True, Glow, Punch, Slate, Cine, Film, Mono, From Photo)
+                if (!uiState.isFilterTrayOpen && uiState.mode != CameraMode.MORE && uiState.mode != CameraMode.PRO) {
+                    QuickLooksStrip(
+                        selectedFilter = uiState.selectedFilter,
+                        onFilterSelected = {
+                            if (uiState.settings.hapticFeedback) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            viewModel.onFilterSelected(it)
+                        },
+                        onPickPhotoForLook = { uri -> viewModel.onExtractCustomLookFromUri(context, uri) },
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
                 }
 
                 // Quick Back Camera Lens Selector Strip (only when phone has multiple rear cameras)
@@ -717,6 +733,7 @@ fun CameraScreen(
             ) {
                 SettingsScreen(
                     settings = uiState.settings,
+                    deviceProfile = uiState.deviceProfile,
                     availableBackCameras = uiState.availableBackCameras,
                     selectedBackCameraId = uiState.selectedBackCameraId,
                     onBackCameraSelected = { viewModel.onBackCameraSelected(it) },
@@ -739,7 +756,7 @@ fun CameraScreen(
                 )
             }
 
-            // Fullscreen Gallery / Photo Viewer Dialog
+            // Fullscreen Gallery / Photo Viewer Dialog with Hold-to-Compare Before/After
             if (uiState.isGalleryViewerOpen && uiState.lastCapturedMediaUri != null) {
                 val activeUri = uiState.lastCapturedMediaUri!!
                 GalleryViewerDialog(
@@ -747,6 +764,9 @@ fun CameraScreen(
                     mediaVersion = uiState.mediaVersion,
                     isEnhancing = activeUri in uiState.processingUris,
                     isAiEnhanced = activeUri in uiState.enhancedUris,
+                    isAiReconstructed = activeUri in uiState.aiReconstructedUris,
+                    originalPath = uiState.originalPathByUri[activeUri],
+                    pipelineNote = uiState.lastPipelineNote,
                     activeFilter = uiState.selectedFilter,
                     onClose = { viewModel.closeGalleryViewer() },
                     onDelete = { viewModel.onDeleteMedia(activeUri, context) }

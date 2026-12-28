@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -17,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Compare
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Share
@@ -39,6 +41,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.priestemra.processing.FilterPreset
 import com.priestemra.ui.theme.*
+import java.io.File
 import java.util.Locale
 
 @Composable
@@ -47,6 +50,9 @@ fun GalleryViewerDialog(
     mediaVersion: Int = 0,
     isEnhancing: Boolean = false,
     isAiEnhanced: Boolean = false,
+    isAiReconstructed: Boolean = false,
+    originalPath: String? = null,
+    pipelineNote: String? = null,
     activeFilter: FilterPreset,
     onClose: () -> Unit,
     onDelete: () -> Unit
@@ -56,18 +62,29 @@ fun GalleryViewerDialog(
     var offsetX by remember { mutableStateOf(0f) }
     var offsetY by remember { mutableStateOf(0f) }
     var showInfoSheet by remember { mutableStateOf(false) }
+    var isComparingOriginal by remember { mutableStateOf(false) }
+
+    val hasOriginal = remember(originalPath) {
+        originalPath != null && File(originalPath).exists()
+    }
 
     // Read real image resolution & file size whenever the photo is updated/enhanced
     val imageMeta by remember(mediaUri, mediaVersion) {
         mutableStateOf(readImageMetadata(context, mediaUri))
     }
 
-    val imageRequest = remember(mediaUri, mediaVersion) {
+    val displayedModel: Any = if (isComparingOriginal && hasOriginal) {
+        File(originalPath!!)
+    } else {
+        mediaUri
+    }
+
+    val imageRequest = remember(displayedModel, mediaVersion, isComparingOriginal) {
         ImageRequest.Builder(context)
-            .data(mediaUri)
-            .memoryCacheKey("${mediaUri}_$mediaVersion")
-            .diskCacheKey("${mediaUri}_$mediaVersion")
-            .crossfade(true)
+            .data(displayedModel)
+            .memoryCacheKey("${displayedModel}_${mediaVersion}_$isComparingOriginal")
+            .diskCacheKey("${displayedModel}_${mediaVersion}_$isComparingOriginal")
+            .crossfade(false)
             .build()
     }
 
@@ -157,8 +174,10 @@ fun GalleryViewerDialog(
                         }
                         Text(
                             text = when {
-                                isEnhancing -> "ENHANCING WITH AI..."
-                                isAiEnhanced -> "AI ENHANCED"
+                                isComparingOriginal -> "ORIGINAL (UNENHANCED)"
+                                isEnhancing -> "MERGING LIGHTSTACK..."
+                                isAiReconstructed -> "AI RECONSTRUCTED"
+                                isAiEnhanced -> "LIGHTSTACK HDR"
                                 else -> "PRIESTEMRA COMPUTATIONAL"
                             },
                             color = SamsungWhite,
@@ -228,6 +247,43 @@ fun GalleryViewerDialog(
                     Text("Share", color = SamsungWhite85, fontSize = 12.sp)
                 }
 
+                // Before/After Compare Button (Master Plan Trust Rule!)
+                if (hasOriginal) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.pointerInput(Unit) {
+                            detectTapGestures(
+                                onPress = {
+                                    isComparingOriginal = true
+                                    tryAwaitRelease()
+                                    isComparingOriginal = false
+                                }
+                            )
+                        }
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .clip(CircleShape)
+                                .background(if (isComparingOriginal) SamsungYellow else SamsungOverlay),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Compare,
+                                contentDescription = "Compare Original",
+                                tint = if (isComparingOriginal) SamsungBlack else SamsungWhite,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = if (isComparingOriginal) "Original" else "Compare",
+                            color = if (isComparingOriginal) SamsungYellow else SamsungWhite85,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
                 // Delete
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -289,14 +345,17 @@ fun GalleryViewerDialog(
                         DetailRow(
                             label = "Status",
                             value = when {
-                                isEnhancing -> "Enhancing in background..."
-                                isAiEnhanced -> "Real-ESRGAN 4x AI Enhanced"
+                                isEnhancing -> "Processing in background..."
+                                isAiReconstructed -> "Lightstack + AI Reconstructed"
+                                isAiEnhanced -> "Lightstack Computational"
                                 else -> "Captured"
                             }
                         )
-                        DetailRow(label = "Color Look", value = activeFilter.title)
+                        DetailRow(label = "Pipeline", value = pipelineNote ?: "Lightstack 2.0")
+                        DetailRow(label = "Look", value = activeFilter.title)
+                        DetailRow(label = "Originals", value = if (hasOriginal) "Kept (Hold Compare)" else "Off")
                         DetailRow(label = "Location", value = "DCIM/Priestemra")
-                        DetailRow(label = "Engine", value = "Priestemra Computational Sensor 2.0")
+                        DetailRow(label = "Engine", value = "Priestemra Image Intelligence 2.2")
                     }
                 }
             }

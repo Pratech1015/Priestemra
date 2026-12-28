@@ -1,6 +1,11 @@
 package com.priestemra.camera
 
 import android.content.Context
+import android.os.Build
+import com.priestemra.intelligence.DeviceCapabilityProfile
+import com.priestemra.intelligence.DeviceTier
+import com.priestemra.intelligence.ZslSupportMode
+import com.priestemra.processing.ColorFilterEngine
 import com.priestemra.processing.FilterPreset
 
 /**
@@ -26,7 +31,8 @@ class SettingsRepository(context: Context) {
             volumeKeyShutter = prefs.getBoolean(KEY_VOLUME_SHUTTER, true),
             swipeToFlipCamera = prefs.getBoolean(KEY_SWIPE_FLIP, true),
             hapticFeedback = prefs.getBoolean(KEY_HAPTIC_FEEDBACK, true),
-            autoCheckUpdates = prefs.getBoolean(KEY_AUTO_UPDATE, true)
+            autoCheckUpdates = prefs.getBoolean(KEY_AUTO_UPDATE, true),
+            keepUnenhancedOriginals = prefs.getBoolean(KEY_KEEP_ORIGINALS, true)
         )
     }
 
@@ -46,6 +52,7 @@ class SettingsRepository(context: Context) {
             .putBoolean(KEY_SWIPE_FLIP, settings.swipeToFlipCamera)
             .putBoolean(KEY_HAPTIC_FEEDBACK, settings.hapticFeedback)
             .putBoolean(KEY_AUTO_UPDATE, settings.autoCheckUpdates)
+            .putBoolean(KEY_KEEP_ORIGINALS, settings.keepUnenhancedOriginals)
             .apply()
     }
 
@@ -74,12 +81,65 @@ class SettingsRepository(context: Context) {
     }
 
     fun loadFilter(): FilterPreset {
+        // Restore custom Look matrix if saved
+        loadCustomLookMatrix()?.let { ColorFilterEngine.customLookMatrix = it }
         val name = prefs.getString(KEY_FILTER, FilterPreset.ORIGINAL.name)
         return FilterPreset.values().firstOrNull { it.name == name } ?: FilterPreset.ORIGINAL
     }
 
     fun saveFilter(preset: FilterPreset) {
         prefs.edit().putString(KEY_FILTER, preset.name).apply()
+    }
+
+    fun saveCustomLookMatrix(matrix: FloatArray) {
+        prefs.edit().putString(KEY_CUSTOM_LOOK_MATRIX, matrix.joinToString(",")).apply()
+    }
+
+    fun loadCustomLookMatrix(): FloatArray? {
+        val raw = prefs.getString(KEY_CUSTOM_LOOK_MATRIX, null) ?: return null
+        val floats = raw.split(",").mapNotNull { it.toFloatOrNull() }
+        return if (floats.size == 20) floats.toFloatArray() else null
+    }
+
+    fun loadCachedDeviceProfile(): DeviceCapabilityProfile? {
+        val fp = prefs.getString(KEY_PROBE_FINGERPRINT, null) ?: return null
+        if (fp != Build.FINGERPRINT) return null
+        return try {
+            val tier = DeviceTier.valueOf(prefs.getString(KEY_PROBE_TIER, DeviceTier.PLUS.name)!!)
+            val zsl = ZslSupportMode.valueOf(prefs.getString(KEY_PROBE_ZSL, ZslSupportMode.APP_RING_BUFFER.name)!!)
+            DeviceCapabilityProfile(
+                tier = tier,
+                totalRamMb = prefs.getLong(KEY_PROBE_RAM, 4096L),
+                cpuCores = prefs.getInt(KEY_PROBE_CORES, 4),
+                apiLevel = prefs.getInt(KEY_PROBE_API, Build.VERSION.SDK_INT),
+                supportsRawCapture = prefs.getBoolean(KEY_PROBE_RAW, false),
+                supportsUltraHdrDisplay = prefs.getBoolean(KEY_PROBE_UHDR, false),
+                zslMode = zsl,
+                backCameraCount = prefs.getInt(KEY_PROBE_BACK_COUNT, 1),
+                maxSensorMegapixels = prefs.getFloat(KEY_PROBE_MAX_MP, 12f),
+                benchmarkScoreMs = prefs.getLong(KEY_PROBE_BENCH_MS, 15L),
+                acceleratorLabel = prefs.getString(KEY_PROBE_ACCEL, "LiteRT XNNPACK") ?: "LiteRT XNNPACK"
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun saveCachedDeviceProfile(profile: DeviceCapabilityProfile) {
+        prefs.edit()
+            .putString(KEY_PROBE_FINGERPRINT, Build.FINGERPRINT)
+            .putString(KEY_PROBE_TIER, profile.tier.name)
+            .putString(KEY_PROBE_ZSL, profile.zslMode.name)
+            .putLong(KEY_PROBE_RAM, profile.totalRamMb)
+            .putInt(KEY_PROBE_CORES, profile.cpuCores)
+            .putInt(KEY_PROBE_API, profile.apiLevel)
+            .putBoolean(KEY_PROBE_RAW, profile.supportsRawCapture)
+            .putBoolean(KEY_PROBE_UHDR, profile.supportsUltraHdrDisplay)
+            .putInt(KEY_PROBE_BACK_COUNT, profile.backCameraCount)
+            .putFloat(KEY_PROBE_MAX_MP, profile.maxSensorMegapixels)
+            .putLong(KEY_PROBE_BENCH_MS, profile.benchmarkScoreMs)
+            .putString(KEY_PROBE_ACCEL, profile.acceleratorLabel)
+            .apply()
     }
 
     fun loadFilterIntensity(): Float = prefs.getFloat(KEY_FILTER_INTENSITY, 1.0f)
@@ -112,6 +172,20 @@ class SettingsRepository(context: Context) {
         private const val KEY_SWIPE_FLIP = "swipe_flip"
         private const val KEY_HAPTIC_FEEDBACK = "haptic_feedback"
         private const val KEY_AUTO_UPDATE = "auto_check_updates"
+        private const val KEY_KEEP_ORIGINALS = "keep_unenhanced_originals"
+        private const val KEY_CUSTOM_LOOK_MATRIX = "custom_look_matrix"
+        private const val KEY_PROBE_FINGERPRINT = "probe_fingerprint"
+        private const val KEY_PROBE_TIER = "probe_tier"
+        private const val KEY_PROBE_ZSL = "probe_zsl"
+        private const val KEY_PROBE_RAM = "probe_ram_mb"
+        private const val KEY_PROBE_CORES = "probe_cpu_cores"
+        private const val KEY_PROBE_API = "probe_api_level"
+        private const val KEY_PROBE_RAW = "probe_supports_raw"
+        private const val KEY_PROBE_UHDR = "probe_supports_uhdr"
+        private const val KEY_PROBE_BACK_COUNT = "probe_back_count"
+        private const val KEY_PROBE_MAX_MP = "probe_max_mp"
+        private const val KEY_PROBE_BENCH_MS = "probe_bench_ms"
+        private const val KEY_PROBE_ACCEL = "probe_accel"
         private const val KEY_ASPECT_RATIO = "aspect_ratio"
         private const val KEY_FLASH_MODE = "flash_mode"
         private const val KEY_TIMER_SECONDS = "timer_seconds"

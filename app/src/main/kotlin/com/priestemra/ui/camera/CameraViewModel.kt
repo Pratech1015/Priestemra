@@ -2,6 +2,7 @@ package com.priestemra.ui.camera
 
 import android.content.ContentUris
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -12,6 +13,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.priestemra.camera.*
+import com.priestemra.intelligence.DeviceCapabilityProbe
+import com.priestemra.processing.ColorFilterEngine
 import com.priestemra.processing.FilterPreset
 import com.priestemra.update.UpdateCheckResult
 import com.priestemra.update.UpdateManager
@@ -64,6 +67,13 @@ class CameraViewModel : ViewModel(), SensorEventListener {
             }
         }
         refreshBackCameras()
+
+        // Probe Device Intelligence asynchronously so cold start to live view stays < 1s
+        viewModelScope.launch(Dispatchers.IO) {
+            val repo = settingsRepository ?: SettingsRepository(context.applicationContext)
+            val profile = DeviceCapabilityProbe.getOrProbe(context.applicationContext, repo)
+            _uiState.update { it.copy(deviceProfile = profile) }
+        }
 
         if (sensorManager == null) {
             sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -357,6 +367,33 @@ class CameraViewModel : ViewModel(), SensorEventListener {
         settingsRepository?.saveFilterIntensity(intensity)
     }
 
+    /**
+     * Master Plan 2.0 Signature Feature: Build a custom Look from any user-chosen photo.
+     */
+    fun onExtractCustomLookFromUri(context: Context, uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                    BitmapFactory.decodeStream(stream, null, opts)
+                } ?: return@launch
+                val matrix = ColorFilterEngine.extractLookFromBitmap(bitmap)
+                bitmap.recycle()
+                settingsRepository?.saveCustomLookMatrix(matrix)
+                settingsRepository?.saveFilter(FilterPreset.CUSTOM_MATCH)
+                _uiState.update {
+                    it.copy(
+                        selectedFilter = FilterPreset.CUSTOM_MATCH,
+                        customLookVersion = it.customLookVersion + 1
+                    )
+                }
+                showToast("Custom Look extracted!", 1800L)
+            } catch (_: Throwable) {
+                showToast("Couldn't read Look from photo", 1800L)
+            }
+        }
+    }
+
     private var burstJob: Job? = null
 
     fun openGalleryViewer() {
@@ -511,6 +548,8 @@ class CameraViewModel : ViewModel(), SensorEventListener {
         cameraManager?.takePicture(
             mode = state.mode,
             aspectRatio = state.aspectRatio,
+            zoomRatio = state.zoomRatio,
+            deviceProfile = state.deviceProfile,
             filter = state.selectedFilter,
             filterIntensity = state.filterIntensity,
             portraitBlurLevel = state.portraitState.blurLevel,
@@ -519,24 +558,39 @@ class CameraViewModel : ViewModel(), SensorEventListener {
             enableAiUpscaler = state.settings.enableAiFlagshipUpscaler,
             enableWatermark = state.settings.enableWatermark,
             enableShutterSound = state.settings.shutterSound,
-            onInstantSaved = { savedUri, willEnhanceInBackground ->
-                _uiState.update {
-                    it.copy(
+            keepUnenhancedOriginals = state.settings.keepUnenhancedOriginals,
+            onInstantSaved = { savedUri, willEnhanceInBackground, originalPath, plan ->
+                _uiState.update { current ->
+                    val updatedOrigs = if (originalPath != null) {
+                        current.originalPathByUri + (savedUri to originalPath)
+                    } else {
+                        current.originalPathByUri
+                    }
+                    current.copy(
                         lastCapturedMediaUri = savedUri,
-                        mediaVersion = it.mediaVersion + 1,
-                        processingUris = if (willEnhanceInBackground) it.processingUris + savedUri else it.processingUris
+                        mediaVersion = current.mediaVersion + 1,
+                        processingUris = if (willEnhanceInBackground) current.processingUris + savedUri else current.processingUris,
+                        originalPathByUri = updatedOrigs,
+                        isHoldStillActive = plan?.shouldShowHoldStillRing == true,
+                        lastPipelineNote = plan?.planSummary
                     )
                 }
             },
-            onEnhancementComplete = { enhancedUri ->
-                _uiState.update {
-                    it.copy(
-                        processingUris = it.processingUris - enhancedUri,
-                        enhancedUris = it.enhancedUris + enhancedUri,
-                        mediaVersion = it.mediaVersion + 1
+            onEnhancementComplete = { enhancedUri, wasAiReconstructed, pipelineNote ->
+                _uiState.update { current ->
+                    current.copy(
+                        processingUris = current.processingUris - enhancedUri,
+                        enhancedUris = current.enhancedUris + enhancedUri,
+                        aiReconstructedUris = if (wasAiReconstructed) current.aiReconstructedUris + enhancedUri else current.aiReconstructedUris,
+                        mediaVersion = current.mediaVersion + 1,
+                        isHoldStillActive = false,
+                        lastPipelineNote = pipelineNote ?: current.lastPipelineNote
                     )
                 }
-                showToast("AI enhancement ready", 1500L)
+                showToast(
+                    if (wasAiReconstructed) "Lightstack + AI Reconstructed" else "Lightstack complete",
+                    1500L
+                )
             }
         )
     }

@@ -1,5 +1,9 @@
 package com.priestemra.ui.camera.components
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -12,9 +16,9 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Text
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AddPhotoAlternate
+import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -27,14 +31,120 @@ import androidx.compose.ui.unit.sp
 import com.priestemra.processing.FilterPreset
 import com.priestemra.ui.theme.*
 
+/**
+ * Compact one-swipe Looks Strip directly visible on the main camera screen
+ * (True, Glow, Punch, Slate, Cine, Film, Mono + Match From Photo).
+ */
+@Composable
+fun QuickLooksStrip(
+    selectedFilter: FilterPreset,
+    onFilterSelected: (FilterPreset) -> Unit,
+    onPickPhotoForLook: (Uri) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val photoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) onPickPhotoForLook(uri)
+    }
+
+    LazyRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        contentPadding = PaddingValues(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        items(FilterPreset.values().filter { it != FilterPreset.CUSTOM_MATCH }) { preset ->
+            val isSelected = preset == selectedFilter
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(if (isSelected) SamsungYellow else SamsungOverlay)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = { onFilterSelected(preset) }
+                    )
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(preset.previewColor)
+                            .border(0.8.dp, if (isSelected) SamsungBlack else SamsungWhite40, CircleShape)
+                    )
+                    Text(
+                        text = preset.title,
+                        color = if (isSelected) SamsungBlack else SamsungWhite85,
+                        fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                    )
+                }
+            }
+        }
+
+        // Master Plan 2.0 Signature Feature: Build a Look from any reference photo
+        item {
+            val isCustom = selectedFilter == FilterPreset.CUSTOM_MATCH
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(if (isCustom) SamsungYellow else SamsungOverlay)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {
+                            photoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        }
+                    )
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.AddPhotoAlternate,
+                        contentDescription = "Build Look from photo",
+                        tint = if (isCustom) SamsungBlack else SamsungYellow,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = if (isCustom) "My Look" else "From Photo",
+                        color = if (isCustom) SamsungBlack else SamsungWhite85,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun FilterTray(
     selectedFilter: FilterPreset,
     intensity: Float,
     onFilterSelected: (FilterPreset) -> Unit,
     onIntensityChanged: (Float) -> Unit,
+    onPickPhotoForLook: (Uri) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val photoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) onPickPhotoForLook(uri)
+    }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -44,41 +154,50 @@ fun FilterTray(
             .padding(vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Filter intensity slider (only if non-original filter selected)
+        // Look intensity slider + description
         AnimatedVisibility(
             visible = selectedFilter != FilterPreset.ORIGINAL,
             enter = fadeIn(),
             exit = fadeOut()
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "${(intensity * 100).toInt()}%",
-                    color = SamsungYellow,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.width(36.dp)
+                    text = "${selectedFilter.title} — ${selectedFilter.description}",
+                    color = SamsungWhite85,
+                    fontSize = 11.sp
                 )
-                Slider(
-                    value = intensity,
-                    onValueChange = onIntensityChanged,
-                    valueRange = 0f..1f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = SamsungYellow,
-                        activeTrackColor = SamsungYellow,
-                        inactiveTrackColor = SamsungWhite40
-                    ),
-                    modifier = Modifier.weight(1f)
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "${(intensity * 100).toInt()}%",
+                        color = SamsungYellow,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.width(36.dp)
+                    )
+                    Slider(
+                        value = intensity,
+                        onValueChange = onIntensityChanged,
+                        valueRange = 0f..1f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = SamsungYellow,
+                            activeTrackColor = SamsungYellow,
+                            inactiveTrackColor = SamsungWhite40
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
 
-        // Horizontal filter presets carousel
+        // Horizontal Looks carousel
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -92,12 +211,19 @@ fun FilterTray(
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                            onClick = { onFilterSelected(preset) }
+                            onClick = {
+                                if (preset == FilterPreset.CUSTOM_MATCH) {
+                                    photoPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                } else {
+                                    onFilterSelected(preset)
+                                }
+                            }
                         )
                         .padding(horizontal = 4.dp, vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    // Filter Color swatch/preview badge
                     Box(
                         modifier = Modifier
                             .size(42.dp)
@@ -110,7 +236,14 @@ fun FilterTray(
                             ),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (isSelected) {
+                        if (preset == FilterPreset.CUSTOM_MATCH) {
+                            Icon(
+                                imageVector = Icons.Outlined.AddPhotoAlternate,
+                                contentDescription = "From Photo",
+                                tint = SamsungBlack,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else if (isSelected) {
                             Box(
                                 modifier = Modifier
                                     .size(10.dp)

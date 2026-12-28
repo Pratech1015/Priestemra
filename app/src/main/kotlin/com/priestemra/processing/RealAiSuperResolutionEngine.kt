@@ -71,40 +71,70 @@ object RealAiSuperResolutionEngine {
     }
 
     /**
-     * Executes memory-safe Real-ESRGAN 4x deep neural network super-resolution on lower-res inputs,
-     * and flagship native-resolution computational enhancement on already high-res phone sensors.
-     * Guaranteed never to throw OOM / crash the app.
+     * Backwards-compatible wrapper returning enhanced Bitmap directly.
      */
     fun superResolve(context: Context, input: Bitmap): Bitmap {
+        return superResolveWithMeta(context, input).first
+    }
+
+    /**
+     * Executes memory- and time-budgeted Real-ESRGAN 4x reconstruction on lower-res / zoomed inputs
+     * and blends gently with classical upscale to preserve authentic textures without invented artifacts.
+     * Returns (outputBitmap, wasAiReconstructed).
+     */
+    fun superResolveWithMeta(
+        context: Context,
+        input: Bitmap,
+        maxInputEdge: Int = MAX_INPUT_EDGE_FOR_4X_SR,
+        timeBudgetMs: Long = 5000L,
+        blendStrength: Float = 0.80f
+    ): Pair<Bitmap, Boolean> {
         val srcW = input.width
         val srcH = input.height
         val longEdge = max(srcW, srcH)
 
-        // Real phone sensors capture 12MP–50MP (e.g. 4000x3000). Running 4x SR on those would
-        // allocate 192M pixels (>3GB RAM) and instantly OOM-crash. For already crisp high-res
-        // photos, apply flagship post-processing directly at high resolution instead!
-        if (longEdge > MAX_INPUT_EDGE_FOR_4X_SR) {
-            Log.i(TAG, "Input is already high-res (${srcW}x${srcH}); applying safe flagship enhancement.")
-            return safeFlagshipEnhance(input)
+        // Reserve Real-ESRGAN strictly for zoomed crops or compact inputs within device budget.
+        if (longEdge > maxInputEdge) {
+            Log.i(TAG, "Input ${srcW}x${srcH} exceeds crop budget ($maxInputEdge px); using flagship enhancement.")
+            return safeFlagshipEnhance(input) to false
         }
 
         if (!isInitialized || interpreter == null) {
             initialize(context)
         }
-        val tflite = interpreter ?: return safeFlagshipEnhance(input)
+        val tflite = interpreter ?: return safeFlagshipEnhance(input) to false
 
         val targetW = srcW * UPSCALE_FACTOR
         val targetH = srcH * UPSCALE_FACTOR
         if (targetW.toLong() * targetH.toLong() > MAX_OUTPUT_PIXELS) {
             Log.w(TAG, "Target ${targetW}x${targetH} exceeds safe memory cap; using flagship enhancement.")
-            return safeFlagshipEnhance(input)
+            return safeFlagshipEnhance(input) to false
         }
 
         return try {
-            runTiledRealEsrgan(tflite, input, srcW, srcH, targetW, targetH)
+            val sr = runTiledRealEsrgan(tflite, input, srcW, srcH, targetW, targetH, timeBudgetMs)
+                ?: return safeFlagshipEnhance(input) to false
+
+            // Blend AI reconstruction with clean classical upscale when blendStrength < 0.98
+            val finalOut = if (blendStrength in 0.05f..0.97f) {
+                val classical = Bitmap.createScaledBitmap(input, targetW, targetH, true)
+                val blended = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(blended)
+                canvas.drawBitmap(classical, 0f, 0f, null)
+                val blendPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    alpha = (blendStrength * 255f).roundToInt().coerceIn(0, 255)
+                }
+                canvas.drawBitmap(sr, 0f, 0f, blendPaint)
+                classical.recycle()
+                sr.recycle()
+                blended
+            } else {
+                sr
+            }
+            finalOut to true
         } catch (t: Throwable) {
             Log.e(TAG, "Real-ESRGAN failed safely (${t.javaClass.simpleName}: ${t.message}); falling back.", t)
-            safeFlagshipEnhance(input)
+            safeFlagshipEnhance(input) to false
         }
     }
 
@@ -136,9 +166,10 @@ object RealAiSuperResolutionEngine {
         srcW: Int,
         srcH: Int,
         targetW: Int,
-        targetH: Int
-    ): Bitmap {
-        Log.i(TAG, "Starting Real-ESRGAN: ${srcW}x${srcH} -> ${targetW}x${targetH}")
+        targetH: Int,
+        timeBudgetMs: Long
+    ): Bitmap? {
+        Log.i(TAG, "Starting Real-ESRGAN: ${srcW}x${srcH} -> ${targetW}x${targetH} (budget=${timeBudgetMs}ms)")
         val startTime = System.currentTimeMillis()
 
         // Accumulator buffers for blending overlapping tiles
@@ -185,6 +216,10 @@ object RealAiSuperResolutionEngine {
         var tileIdx = 0
         for (startY in tilesY) {
             for (startX in tilesX) {
+                if (tileIdx > 2 && (System.currentTimeMillis() - startTime) > timeBudgetMs) {
+                    Log.w(TAG, "Real-ESRGAN exceeded time budget (${timeBudgetMs}ms) at tile $tileIdx/$totalTiles; aborting gracefully.")
+                    return null
+                }
                 val curTileW = min(TILE_SIZE, srcW - startX)
                 val curTileH = min(TILE_SIZE, srcH - startY)
 

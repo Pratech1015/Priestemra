@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.priestemra.camera.BackCameraOption
 import com.priestemra.camera.CameraSettings
+import com.priestemra.intelligence.DeviceCapabilityProfile
 import com.priestemra.ui.theme.*
 
 private val OneUiBackground = Color(0xFF000000)
@@ -35,6 +36,7 @@ private val OneUiAccent = SamsungYellow
 @Composable
 fun SettingsScreen(
     settings: CameraSettings,
+    deviceProfile: DeviceCapabilityProfile? = null,
     availableBackCameras: List<BackCameraOption> = emptyList(),
     selectedBackCameraId: String? = null,
     onBackCameraSelected: (String) -> Unit = {},
@@ -200,6 +202,15 @@ fun SettingsScreen(
                 OneUiDividerLine()
 
                 OneUiToggleRow(
+                    title = "Keep unenhanced originals",
+                    subtitle = "Save original shot for instant Before/After Compare in the gallery viewer",
+                    checked = settings.keepUnenhancedOriginals,
+                    onCheckedChange = { onSettingsChanged(settings.copy(keepUnenhancedOriginals = it)) }
+                )
+
+                OneUiDividerLine()
+
+                OneUiToggleRow(
                     title = "High efficiency pictures",
                     subtitle = "Save space by capturing photos in HEIF format",
                     checked = settings.highEfficiencyPictures,
@@ -320,9 +331,21 @@ fun SettingsScreen(
 
                 OneUiClickableRow(
                     title = "About Camera",
-                    subtitle = "Priestemra v2.1.0 (Flagship Async Build)",
+                    subtitle = "Priestemra v2.2.0 (Lightstack 2.0 · Flagship Intelligence)",
                     onClick = {}
                 )
+
+                if (deviceProfile != null) {
+                    OneUiDividerLine()
+
+                    OneUiClickableRow(
+                        title = "Device Intelligence Tier: ${deviceProfile.tier.label}",
+                        subtitle = "${deviceProfile.totalRamMb} MB RAM · ${deviceProfile.zslMode.label} · " +
+                            (if (deviceProfile.supportsRawCapture) "RAW16" else "YUV/JPEG") +
+                            (if (deviceProfile.supportsUltraHdrDisplay) " · Ultra HDR" else ""),
+                        onClick = {}
+                    )
+                }
 
                 OneUiDividerLine()
 
