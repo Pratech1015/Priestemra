@@ -34,6 +34,7 @@ import com.priestemra.processing.ColorFilterEngine
 import com.priestemra.processing.ComputationalPhotographyEngine
 import com.priestemra.processing.FilterPreset
 import com.priestemra.processing.RealAiSuperResolutionEngine
+import com.priestemra.processing.OfflinePreprocessingIntelligence
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -829,7 +830,26 @@ class CameraManager(private val context: Context) {
                 Log.e(TAG, "Mode processing skipped safely: ${t.message}", t)
             }
 
-            // 3. Budgeted Real-ESRGAN AI Reconstruction (crops/compact sensors) + Flagship Detail
+            // 3. Offline pre-processing intelligence. This assesses the fused/mode-processed
+            // image before reconstruction and records conservative scene recommendations.
+            // It never changes the existing Real-ESRGAN activation or reconstruction behavior.
+            try {
+                val assessment = OfflinePreprocessingIntelligence.assess(bitmap)
+                pipelineDetail = "$pipelineDetail · ${assessment.summary}"
+                Log.i(
+                    TAG,
+                    "Preprocess assessment: scene=${assessment.sceneHint}, " +
+                        "luma=${"%.3f".format(Locale.US, assessment.meanLuma)}, " +
+                        "shadowRatio=${"%.3f".format(Locale.US, assessment.shadowRatio)}, " +
+                        "highlightRatio=${"%.3f".format(Locale.US, assessment.highlightRatio)}, " +
+                        "denoiseHint=${assessment.suggestedDenoiseStrength}, " +
+                        "sharpenHint=${assessment.suggestedSharpenStrength}"
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "Offline preprocessing assessment skipped: ${t.message}")
+            }
+
+            // 4. Budgeted Real-ESRGAN AI Reconstruction (crops/compact sensors) + Flagship Detail
             if (plan.runAiReconstruction && mode != CameraMode.PRO) {
                 try {
                     val (resolved, reconstructed) = RealAiSuperResolutionEngine.superResolveWithMeta(
@@ -850,7 +870,7 @@ class CameraManager(private val context: Context) {
                 }
             }
 
-            // 4. Looks 2.0 Color Science
+            // 5. Looks 2.0 Color Science
             if (filter != FilterPreset.ORIGINAL && filterIntensity > 0.01f) {
                 try {
                     val filtered = ColorFilterEngine.applyFilterToBitmap(bitmap, filter, filterIntensity)
@@ -861,7 +881,7 @@ class CameraManager(private val context: Context) {
                 }
             }
 
-            // 5. Watermark burn-in if enabled
+            // 6. Watermark burn-in if enabled
             if (enableWatermark) {
                 try {
                     val watermarked = ComputationalPhotographyEngine.addWatermark(bitmap)
@@ -872,7 +892,7 @@ class CameraManager(private val context: Context) {
                 }
             }
 
-            // 6. Replace the exact same MediaStore entry in-place ("wt") and mark AI Reconstructed EXIF if applicable
+            // 7. Replace the exact same MediaStore entry in-place ("wt") and mark AI Reconstructed EXIF if applicable
             replaceBitmapInMediaStore(targetUri, bitmap, wasAiReconstructed, pipelineDetail)
             bitmap.recycle()
 
