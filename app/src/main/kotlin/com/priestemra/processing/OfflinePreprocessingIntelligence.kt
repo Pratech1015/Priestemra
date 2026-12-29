@@ -141,6 +141,7 @@ object OfflinePreprocessingIntelligence {
         val output = source.copyOf()
         val lift = assessment.suggestedExposureLift.coerceIn(0f, 0.16f)
         val denoise = assessment.suggestedDenoiseStrength.coerceIn(0f, 0.65f)
+        val neighbourOffsets = intArrayOf(-1, 1, -width, width)
 
         fun luma(pixel: Int): Float {
             val r = (pixel shr 16) and 0xFF
@@ -157,7 +158,7 @@ object OfflinePreprocessingIntelligence {
                 val r = (pixel shr 16) and 0xFF
                 val g = (pixel shr 8) and 0xFF
                 val b = pixel and 0xFF
-                val currentLuma = luma(pixel) / 255f
+                val currentLuma = luma(pixel)
 
                 // Smoothly lift only darker tones; highlights receive effectively no gain.
                 val shadowGate = ((0.78f - currentLuma) / 0.78f).coerceIn(0f, 1f)
@@ -169,8 +170,8 @@ object OfflinePreprocessingIntelligence {
                 var sumG = 0f
                 var sumB = 0f
                 var weightSum = 0f
-                val neighbourIndices = intArrayOf(index - 1, index + 1, index - width, index + width)
-                for (neighbourIndex in neighbourIndices) {
+                for (offset in neighbourOffsets) {
+                    val neighbourIndex = index + offset
                     val neighbour = source[neighbourIndex]
                     val difference = kotlin.math.abs(luma(neighbour) - luma(pixel))
                     val weight = (1f - difference / 52f).coerceIn(0f, 1f)
