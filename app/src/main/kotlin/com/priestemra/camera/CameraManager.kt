@@ -833,8 +833,10 @@ class CameraManager(private val context: Context) {
             // 3. Offline pre-processing intelligence. This assesses the fused/mode-processed
             // image before reconstruction and records conservative scene recommendations.
             // It never changes the existing Real-ESRGAN activation or reconstruction behavior.
+            var preprocessingAssessment: OfflinePreprocessingIntelligence.Assessment? = null
             try {
                 val assessment = OfflinePreprocessingIntelligence.assess(bitmap)
+                preprocessingAssessment = assessment
                 pipelineDetail = "$pipelineDetail · ${assessment.summary}"
                 Log.i(
                     TAG,
@@ -847,6 +849,21 @@ class CameraManager(private val context: Context) {
                 )
             } catch (t: Throwable) {
                 Log.w(TAG, "Offline preprocessing assessment skipped: ${t.message}")
+            }
+
+            // Apply the assessment only when it identifies a genuinely low-light scene.
+            // This pass is conservative, edge-aware, and leaves the source untouched.
+            preprocessingAssessment?.let { assessment ->
+                try {
+                    val enhanced = OfflinePreprocessingIntelligence.applyAdaptiveEnhancement(bitmap, assessment)
+                    if (enhanced !== bitmap) {
+                        bitmap.recycle()
+                        bitmap = enhanced
+                        pipelineDetail = "$pipelineDetail · Adaptive low-light"
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Adaptive low-light enhancement skipped safely: ${t.message}")
+                }
             }
 
             // 4. Budgeted Real-ESRGAN AI Reconstruction (crops/compact sensors) + Flagship Detail
