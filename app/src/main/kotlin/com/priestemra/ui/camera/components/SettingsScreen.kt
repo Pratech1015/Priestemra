@@ -141,9 +141,9 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            // SECTION 1.5: CAMERA LENSES (shown when phone has multiple rear cameras)
+            // SECTION 1.5: CAMERA LENSES (shown when phone has 2, 3, 4+ rear cameras)
             if (availableBackCameras.size > 1) {
-                OneUiSectionTitle("BACK CAMERA LENS")
+                OneUiSectionTitle("BACK CAMERA LENS (${availableBackCameras.size} DETECTED)")
                 OneUiCardContainer {
                     availableBackCameras.forEachIndexed { index, lens ->
                         val isSelected = lens.id == selectedBackCameraId
@@ -331,7 +331,7 @@ fun SettingsScreen(
 
                 OneUiClickableRow(
                     title = "About Camera",
-                    subtitle = "Priestemra v2.3.0 (Lightstack 2.0 · Live Looks)",
+                    subtitle = "Priestemra v2.4.0 (Multi-Lens Rear Selector)",
                     onClick = {}
                 )
 

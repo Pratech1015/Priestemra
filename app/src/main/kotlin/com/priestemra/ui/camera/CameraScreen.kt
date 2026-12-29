@@ -21,6 +21,8 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -707,19 +709,21 @@ fun CameraScreen(
                 // Filters/Looks ONLY appear when the user explicitly clicks the Filters wand button in TopBar
                 // Active non-default Look shows a tiny dismissible badge near the top right if tray is closed
 
-                // Quick Back Camera Lens Selector Strip (only when phone has multiple rear cameras)
+                // Quick Back Camera Lens Selector Strip (supports 2, 3, 4+ rear cameras)
                 if (!uiState.isFrontCamera && uiState.availableBackCameras.size > 1 && uiState.mode != CameraMode.MORE) {
                     Surface(
                         color = SamsungOverlay,
                         shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier.padding(bottom = 8.dp)
+                        modifier = Modifier
+                            .padding(horizontal = 16.dp)
+                            .padding(bottom = 8.dp)
                     ) {
-                        Row(
+                        LazyRow(
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            uiState.availableBackCameras.forEach { lens ->
+                            items(uiState.availableBackCameras, key = { it.id }) { lens ->
                                 val isSelected = lens.id == uiState.selectedBackCameraId
                                 Box(
                                     modifier = Modifier
@@ -735,13 +739,14 @@ fun CameraScreen(
                                                 viewModel.onBackCameraSelected(lens.id)
                                             }
                                         )
-                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
                                         text = lens.label,
                                         color = if (isSelected) SamsungBlack else SamsungWhite85,
                                         fontSize = 11.sp,
+                                        maxLines = 1,
                                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
                                     )
                                 }

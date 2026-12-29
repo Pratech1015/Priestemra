@@ -101,14 +101,24 @@ class CameraViewModel : ViewModel(), SensorEventListener {
     }
 
     fun onBackCameraSelected(cameraId: String) {
+        val option = _uiState.value.availableBackCameras.firstOrNull { it.id == cameraId }
+        val newZoom = if (option?.parentLogicalId != null) {
+            option.equivalentZoom
+        } else {
+            1.0f
+        }
         _uiState.update {
             it.copy(
                 selectedBackCameraId = cameraId,
-                isFrontCamera = false
+                isFrontCamera = false,
+                zoomRatio = newZoom.coerceIn(it.minZoomRatio, it.maxZoomRatio)
             )
         }
+        if (option?.parentLogicalId != null) {
+            cameraManager?.setZoomRatio(newZoom)
+        }
         settingsRepository?.saveSelectedBackCameraId(cameraId)
-        val label = _uiState.value.availableBackCameras.firstOrNull { it.id == cameraId }?.label ?: "Camera $cameraId"
+        val label = option?.label ?: "Camera $cameraId"
         showToast("Back lens: $label", 1400L)
     }
 

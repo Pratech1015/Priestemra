@@ -62,50 +62,118 @@ class CameraManager(private val context: Context) {
     var onError: ((String) -> Unit)? = null
 
     /**
-     * Enumerates all back-facing cameras exposed by Camera2 so users on multi-lens
-     * phones can explicitly pick their preferred rear lens (Ultra-wide, Main, Telephoto, etc.).
+     * Enumerates ALL back-facing cameras on the device — supporting phones with 2, 3, 4, or more
+     * rear lenses across BOTH standalone Camera2 IDs and logical multi-camera physicalCameraIds
+     * (used by Samsung, Pixel, OnePlus, Xiaomi, etc.).
      */
     fun getAvailableBackCameras(): List<BackCameraOption> {
         return try {
             val sysCam = context.getSystemService(Context.CAMERA_SERVICE) as AndroidCameraManager
-            val rawList = mutableListOf<Pair<String, Float>>()
+            data class RawLens(
+                val id: String,
+                val focalMm: Float,
+                val parentLogicalId: String?
+            )
+
+            val discovered = linkedMapOf<String, RawLens>()
+
             for (id in sysCam.cameraIdList) {
                 val chars = sysCam.getCameraCharacteristics(id)
                 val facing = chars.get(CameraCharacteristics.LENS_FACING)
-                if (facing == CameraCharacteristics.LENS_FACING_BACK) {
-                    val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                    val focal = focalLengths?.firstOrNull() ?: 0f
-                    rawList.add(id to focal)
+                if (facing != CameraCharacteristics.LENS_FACING_BACK) continue
+
+                val physicalIds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    chars.physicalCameraIds
+                } else {
+                    emptySet()
+                }
+
+                if (physicalIds.size >= 2) {
+                    // Logical multi-camera wrapping 2, 3, 4+ physical lenses (e.g., UW + Main + Tele + Periscope)
+                    for (physId in physicalIds) {
+                        if (discovered.containsKey(physId)) continue
+                        try {
+                            val pChars = sysCam.getCameraCharacteristics(physId)
+                            val pFacing = pChars.get(CameraCharacteristics.LENS_FACING)
+                            if (pFacing == CameraCharacteristics.LENS_FACING_BACK || pFacing == null) {
+                                val pFocal = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                                    ?.firstOrNull() ?: 0f
+                                discovered[physId] = RawLens(
+                                    id = physId,
+                                    focalMm = pFocal,
+                                    parentLogicalId = id
+                                )
+                            }
+                        } catch (_: Throwable) {
+                            // Some vendor HALs hide characteristics of restricted physical IDs
+                            discovered[physId] = RawLens(id = physId, focalMm = 0f, parentLogicalId = id)
+                        }
+                    }
+                } else {
+                    // Standalone back camera ID
+                    if (!discovered.containsKey(id)) {
+                        val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                            ?.firstOrNull() ?: 0f
+                        discovered[id] = RawLens(id = id, focalMm = focal, parentLogicalId = null)
+                    }
                 }
             }
+
+            if (discovered.isEmpty()) return emptyList()
+
             // Sort from widest (smallest focal length) to longest telephoto
-            val sorted = rawList.sortedBy { it.second }
-            if (sorted.isEmpty()) return emptyList()
+            val sorted = discovered.values.sortedWith(
+                compareBy<RawLens> { if (it.focalMm > 0f) it.focalMm else Float.MAX_VALUE }
+                    .thenBy { it.id }
+            )
 
-            val mainFocal = sorted.firstOrNull { it.second in 3.5f..6.5f }?.second
-                ?: sorted[sorted.size / 2].second
+            // Estimate primary "1x" lens focal length (typically ~4.3–6.9 mm on smartphones)
+            val mainFocal = sorted.firstOrNull { it.focalMm in 3.8f..7.2f }?.focalMm
+                ?: sorted.firstOrNull { it.focalMm > 0f }?.focalMm
+                ?: 1f
 
-            val labelCounts = mutableMapOf<String, Int>()
-            sorted.mapIndexed { idx, (id, focal) ->
-                val baseLabel = when {
-                    focal > 0f && focal < mainFocal * 0.78f -> "Ultra-wide"
-                    focal > 0f && focal > mainFocal * 1.35f -> "Telephoto"
-                    idx == 0 && sorted.size == 1 -> "Main Back"
-                    else -> "Main"
-                }
-                val count = (labelCounts[baseLabel] ?: 0) + 1
-                labelCounts[baseLabel] = count
-                val finalLabel = if (count > 1) "$baseLabel $count" else baseLabel
-                val detail = if (focal > 0f) {
-                    String.format(Locale.US, "ID %s · %.1f mm", id, focal)
+            val usedLabels = mutableMapOf<String, Int>()
+            sorted.mapIndexed { idx, raw ->
+                val eqZoom = if (raw.focalMm > 0f && mainFocal > 0f) {
+                    (raw.focalMm / mainFocal).coerceIn(0.4f, 10.0f)
                 } else {
-                    "Camera ID $id"
+                    1.0f
                 }
+
+                val baseLabel = when {
+                    sorted.size == 1 -> "Main Back"
+                    raw.focalMm > 0f && eqZoom < 0.78f ->
+                        String.format(Locale.US, "%.1f× UW", eqZoom)
+                    raw.focalMm > 0f && eqZoom in 0.78f..1.25f -> "1× Main"
+                    raw.focalMm > 0f && eqZoom > 1.25f -> {
+                        val rounded = kotlin.math.round(eqZoom * 10f) / 10f
+                        if (rounded == rounded.toInt().toFloat()) {
+                            "${rounded.toInt()}× Tele"
+                        } else {
+                            String.format(Locale.US, "%.1f× Tele", rounded)
+                        }
+                    }
+                    else -> "Back ${idx + 1}"
+                }
+
+                val count = (usedLabels[baseLabel] ?: 0) + 1
+                usedLabels[baseLabel] = count
+                val finalLabel = if (count > 1) "$baseLabel #$count" else baseLabel
+
+                val kindTag = if (raw.parentLogicalId != null) "Physical · Parent ${raw.parentLogicalId}" else "Standalone"
+                val detail = if (raw.focalMm > 0f) {
+                    String.format(Locale.US, "ID %s · %.1f mm · %s", raw.id, raw.focalMm, kindTag)
+                } else {
+                    "ID ${raw.id} · $kindTag"
+                }
+
                 BackCameraOption(
-                    id = id,
+                    id = raw.id,
                     label = finalLabel,
                     detail = detail,
-                    focalLengthMm = focal
+                    focalLengthMm = raw.focalMm,
+                    equivalentZoom = eqZoom,
+                    parentLogicalId = raw.parentLogicalId
                 )
             }
         } catch (t: Throwable) {
@@ -167,14 +235,28 @@ class CameraManager(private val context: Context) {
     ) {
         val provider = cameraProvider ?: return
 
+        val selectedOption = if (!isFrontCamera && !selectedBackCameraId.isNullOrEmpty()) {
+            getAvailableBackCameras().firstOrNull { it.id == selectedBackCameraId }
+        } else {
+            null
+        }
+        // For physical sub-cameras inside a logical multi-camera, bind the parent logical ID
+        // and switch zoom/optical lens via its equivalent zoom ratio so CameraX never crashes.
+        val bindTargetCameraId = selectedOption?.parentLogicalId ?: selectedBackCameraId
+        val targetZoom = if (selectedOption?.parentLogicalId != null) {
+            selectedOption.equivalentZoom
+        } else {
+            zoomRatio
+        }
+
         val cameraSelector = if (isFrontCamera) {
             CameraSelector.DEFAULT_FRONT_CAMERA
-        } else if (!selectedBackCameraId.isNullOrEmpty()) {
+        } else if (!bindTargetCameraId.isNullOrEmpty()) {
             CameraSelector.Builder()
                 .addCameraFilter { cameraInfos ->
                     val matched = cameraInfos.filter { info ->
                         try {
-                            Camera2CameraInfo.from(info).cameraId == selectedBackCameraId
+                            Camera2CameraInfo.from(info).cameraId == bindTargetCameraId
                         } catch (_: Throwable) {
                             false
                         }
@@ -271,7 +353,7 @@ class CameraManager(private val context: Context) {
                     videoCapture
                 )
             }
-            setZoomRatio(zoomRatio)
+            setZoomRatio(targetZoom)
         } catch (e: Exception) {
             Log.e(TAG, "Use case binding failed", e)
             // Safe fallback to default back camera if selected lens failed to bind
@@ -285,7 +367,7 @@ class CameraManager(private val context: Context) {
                         imageCapture,
                         videoCapture
                     )
-                    setZoomRatio(zoomRatio)
+                    setZoomRatio(targetZoom)
                     return
                 } catch (_: Exception) {
                 }

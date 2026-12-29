@@ -96,7 +96,9 @@ data class BackCameraOption(
     val id: String,
     val label: String,
     val detail: String,
-    val focalLengthMm: Float = 0f
+    val focalLengthMm: Float = 0f,
+    val equivalentZoom: Float = 1.0f,
+    val parentLogicalId: String? = null // non-null when lens is a physical sub-camera inside a logical multi-camera
 )
 
 data class CameraSettings(
