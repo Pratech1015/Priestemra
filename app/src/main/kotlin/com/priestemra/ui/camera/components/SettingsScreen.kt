@@ -331,7 +331,7 @@ fun SettingsScreen(
 
                 OneUiClickableRow(
                     title = "About Camera",
-                    subtitle = "Priestemra v2.2.0 (Lightstack 2.0 · Flagship Intelligence)",
+                    subtitle = "Priestemra v2.3.0 (Lightstack 2.0 · Live Looks)",
                     onClick = {}
                 )
 

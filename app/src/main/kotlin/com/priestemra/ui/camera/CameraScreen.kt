@@ -2,12 +2,16 @@ package com.priestemra.ui.camera
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.RenderEffect
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.*
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,6 +31,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -45,6 +51,7 @@ import com.priestemra.MainActivity
 import com.priestemra.camera.AspectRatioMode
 import com.priestemra.camera.CameraManager
 import com.priestemra.camera.CameraMode
+import com.priestemra.processing.ColorFilterEngine
 import com.priestemra.processing.FilterPreset
 import com.priestemra.ui.camera.components.*
 import com.priestemra.ui.theme.*
@@ -174,10 +181,12 @@ fun CameraScreen(
                     .align(Alignment.Center)
                     .clip(RoundedCornerShape(if (uiState.aspectRatio == AspectRatioMode.RATIO_FULL) 0.dp else 12.dp))
             ) {
-                // Viewfinder PreviewView
+                // Viewfinder PreviewView with GPU-accelerated live Look/Filter RenderEffect
                 AndroidView(
                     factory = { ctx ->
                         PreviewView(ctx).apply {
+                            // COMPATIBLE uses TextureView so Android 12+ RenderEffect applies live color filters at 60fps
+                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                             scaleType = PreviewView.ScaleType.FILL_CENTER
                             previewView = this
                             cameraManager.initialize(
@@ -192,7 +201,23 @@ fun CameraScreen(
                             )
                         }
                     },
-                    update = {},
+                    update = { view ->
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            val activeLook = uiState.selectedFilter
+                            val intensity = uiState.filterIntensity
+                            // Touch customLookVersion so Compose recomposes when user extracts a new Look from photo
+                            @Suppress("UNUSED_VARIABLE")
+                            val lookVer = uiState.customLookVersion
+                            if (activeLook != FilterPreset.ORIGINAL && intensity > 0.01f && uiState.mode != CameraMode.PRO) {
+                                val cm = ColorFilterEngine.getColorMatrix(activeLook, intensity)
+                                view.setRenderEffect(
+                                    RenderEffect.createColorFilterEffect(ColorMatrixColorFilter(cm))
+                                )
+                            } else {
+                                view.setRenderEffect(null)
+                            }
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxSize()
                         .onGloballyPositioned { coordinates ->
@@ -224,14 +249,41 @@ fun CameraScreen(
                                 }
                             )
                         }
-                        .pointerInput(Unit) {
+                        .pointerInput(uiState.zoomRatio, uiState.settings.hapticFeedback) {
                             detectTapGestures(
                                 onTap = { offset ->
                                     viewModel.onTapToFocus(offset, previewWidth, previewHeight)
+                                },
+                                onDoubleTap = {
+                                    if (uiState.settings.hapticFeedback) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    val target = if (uiState.zoomRatio < 1.5f) 2.0f else 1.0f
+                                    viewModel.onZoomSelected(target)
                                 }
                             )
                         }
                 )
+
+                // Live subtle vignette overlay matching active Look
+                val vigAmount = if (uiState.mode != CameraMode.PRO) {
+                    uiState.selectedFilter.vignetteAmount * uiState.filterIntensity
+                } else {
+                    0f
+                }
+                if (vigAmount > 0.01f) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val radius = maxOf(size.width, size.height) * 0.72f
+                        drawRect(
+                            brush = Brush.radialGradient(
+                                0.55f to Color.Transparent,
+                                1.0f to Color.Black.copy(alpha = (vigAmount * 1.15f).coerceIn(0f, 0.55f)),
+                                center = Offset(size.width / 2f, size.height / 2f),
+                                radius = radius
+                            )
+                        )
+                    }
+                }
 
                 // Grid Lines & Horizon Level Overlay
                 GridAndLevelOverlay(
@@ -351,6 +403,37 @@ fun CameraScreen(
                         .align(Alignment.TopEnd)
                         .padding(top = 90.dp, end = 16.dp)
                 )
+            }
+
+            // Hold Still Dark-Scene Multi-Frame Indicator
+            AnimatedVisibility(
+                visible = uiState.isHoldStillActive,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.Center)
+            ) {
+                Surface(
+                    color = SamsungOverlay,
+                    shape = RoundedCornerShape(28.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = SamsungYellow,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Hold still…",
+                            color = SamsungWhite,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
             }
 
             // Active Timer Countdown Overlay
@@ -621,20 +704,8 @@ fun CameraScreen(
                     else -> {}
                 }
 
-                // Always-visible One-Swipe Looks Strip (True, Glow, Punch, Slate, Cine, Film, Mono, From Photo)
-                if (!uiState.isFilterTrayOpen && uiState.mode != CameraMode.MORE && uiState.mode != CameraMode.PRO) {
-                    QuickLooksStrip(
-                        selectedFilter = uiState.selectedFilter,
-                        onFilterSelected = {
-                            if (uiState.settings.hapticFeedback) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            }
-                            viewModel.onFilterSelected(it)
-                        },
-                        onPickPhotoForLook = { uri -> viewModel.onExtractCustomLookFromUri(context, uri) },
-                        modifier = Modifier.padding(bottom = 8.dp)
-                    )
-                }
+                // Filters/Looks ONLY appear when the user explicitly clicks the Filters wand button in TopBar
+                // Active non-default Look shows a tiny dismissible badge near the top right if tray is closed
 
                 // Quick Back Camera Lens Selector Strip (only when phone has multiple rear cameras)
                 if (!uiState.isFrontCamera && uiState.availableBackCameras.size > 1 && uiState.mode != CameraMode.MORE) {
@@ -679,11 +750,16 @@ fun CameraScreen(
                     }
                 }
 
-                // Zoom Pills
+                // Zoom Pills with live zoom badge and crisp haptic feedback
                 ZoomControls(
                     currentZoom = uiState.zoomRatio,
                     availableZoomLevels = uiState.availableZoomLevels,
-                    onZoomSelected = { viewModel.onZoomSelected(it) }
+                    onZoomSelected = {
+                        if (uiState.settings.hapticFeedback) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                        viewModel.onZoomSelected(it)
+                    }
                 )
 
                 Spacer(modifier = Modifier.height(12.dp))
