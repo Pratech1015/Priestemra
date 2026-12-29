@@ -166,30 +166,35 @@ object OfflinePreprocessingIntelligence {
                 val gain = 1f + liftAmount
 
                 // Estimate local chroma noise from four neighbours, rejecting edges.
-                var sumR = 0f
-                var sumG = 0f
-                var sumB = 0f
+                var sumChromaR = 0f
+                var sumChromaG = 0f
+                var sumChromaB = 0f
                 var weightSum = 0f
                 for (offset in neighbourOffsets) {
-                    val neighbourIndex = index + offset
-                    val neighbour = source[neighbourIndex]
-                    val difference = kotlin.math.abs(luma(neighbour) - luma(pixel))
+                    val neighbour = source[index + offset]
+                    val neighbourLuma = luma(neighbour)
+                    val difference = kotlin.math.abs(neighbourLuma - currentLuma) * 255f
                     val weight = (1f - difference / 52f).coerceIn(0f, 1f)
-                    sumR += ((neighbour shr 16) and 0xFF) * weight
-                    sumG += ((neighbour shr 8) and 0xFF) * weight
-                    sumB += (neighbour and 0xFF) * weight
+                    // Average chroma residuals, not RGB values, so local luminance detail survives.
+                    sumChromaR += (((neighbour shr 16) and 0xFF) - neighbourLuma * 255f) * weight
+                    sumChromaG += (((neighbour shr 8) and 0xFF) - neighbourLuma * 255f) * weight
+                    sumChromaB += ((neighbour and 0xFF) - neighbourLuma * 255f) * weight
                     weightSum += weight
                 }
 
                 val chromaBlend = denoise * shadowGate * 0.22f
+                val baseLuma = currentLuma * 255f
                 val nr = if (weightSum > 0f) {
-                    (r + (((sumR / weightSum) - r) * chromaBlend)).coerceIn(0f, 255f)
+                    (baseLuma + (r - baseLuma) * (1f - chromaBlend) +
+                        (sumChromaR / weightSum) * chromaBlend).coerceIn(0f, 255f)
                 } else r.toFloat()
                 val ng = if (weightSum > 0f) {
-                    (g + (((sumG / weightSum) - g) * chromaBlend)).coerceIn(0f, 255f)
+                    (baseLuma + (g - baseLuma) * (1f - chromaBlend) +
+                        (sumChromaG / weightSum) * chromaBlend).coerceIn(0f, 255f)
                 } else g.toFloat()
                 val nb = if (weightSum > 0f) {
-                    (b + (((sumB / weightSum) - b) * chromaBlend)).coerceIn(0f, 255f)
+                    (baseLuma + (b - baseLuma) * (1f - chromaBlend) +
+                        (sumChromaB / weightSum) * chromaBlend).coerceIn(0f, 255f)
                 } else b.toFloat()
 
                 val outR = (nr * gain).toInt().coerceIn(0, 255)
