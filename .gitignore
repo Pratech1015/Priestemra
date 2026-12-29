@@ -1,19 +1,38 @@
+# Gradle and Android build outputs
+.gradle/
+**/build/
+build/
+out/
+captures/
+.externalNativeBuild/
+.cxx/
+.kotlin/
+
+# Android Studio / IntelliJ
 *.iml
-.gradle
-/local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
-.DS_Store
-/build
-/captures
-.externalNativeBuild
-.cxx
+.idea/
+*.ipr
+*.iws
+
+# Local machine configuration
 local.properties
-.kotlin
+.properties
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Signing material and local secrets
 *.jks
 *.keystore
+*.p12
+*.pfx
 keystore.properties
+signing.properties
+secrets.properties
+.env
+.env.*
+
+# Kotlin / Java generated files
+*.class
+*.hprof
+*.log
