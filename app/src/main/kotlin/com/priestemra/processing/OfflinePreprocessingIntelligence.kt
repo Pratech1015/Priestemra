@@ -117,6 +117,92 @@ object OfflinePreprocessingIntelligence {
         )
     }
 
+
+    /**
+     * Applies a restrained, scene-adaptive low-light pass.
+     *
+     * Shadow lift is smoothly gated so highlights and midtones remain stable.
+     * Chroma noise is reduced using a small edge-aware cross-neighbour average;
+     * luminance detail is retained to avoid the waxy look of blanket blur.
+     * The original bitmap is never modified.
+     */
+    fun applyAdaptiveEnhancement(bitmap: Bitmap, assessment: Assessment): Bitmap {
+        if (assessment.sceneHint != SceneHint.LOW_LIGHT ||
+            assessment.suggestedExposureLift <= 0f
+        ) return bitmap
+
+        val width = bitmap.width
+        val height = bitmap.height
+        if (width < 3 || height < 3) return bitmap
+
+        val count = width * height
+        val source = IntArray(count)
+        bitmap.getPixels(source, 0, width, 0, 0, width, height)
+        val output = source.copyOf()
+        val lift = assessment.suggestedExposureLift.coerceIn(0f, 0.16f)
+        val denoise = assessment.suggestedDenoiseStrength.coerceIn(0f, 0.65f)
+
+        fun luma(pixel: Int): Float {
+            val r = (pixel shr 16) and 0xFF
+            val g = (pixel shr 8) and 0xFF
+            val b = pixel and 0xFF
+            return (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
+        }
+
+        for (y in 1 until height - 1) {
+            val row = y * width
+            for (x in 1 until width - 1) {
+                val index = row + x
+                val pixel = source[index]
+                val r = (pixel shr 16) and 0xFF
+                val g = (pixel shr 8) and 0xFF
+                val b = pixel and 0xFF
+                val currentLuma = luma(pixel) / 255f
+
+                // Smoothly lift only darker tones; highlights receive effectively no gain.
+                val shadowGate = ((0.78f - currentLuma) / 0.78f).coerceIn(0f, 1f)
+                val liftAmount = lift * shadowGate * shadowGate
+                val gain = 1f + liftAmount
+
+                // Estimate local chroma noise from four neighbours, rejecting edges.
+                var sumR = 0f
+                var sumG = 0f
+                var sumB = 0f
+                var weightSum = 0f
+                val neighbourIndices = intArrayOf(index - 1, index + 1, index - width, index + width)
+                for (neighbourIndex in neighbourIndices) {
+                    val neighbour = source[neighbourIndex]
+                    val difference = kotlin.math.abs(luma(neighbour) - luma(pixel))
+                    val weight = (1f - difference / 52f).coerceIn(0f, 1f)
+                    sumR += ((neighbour shr 16) and 0xFF) * weight
+                    sumG += ((neighbour shr 8) and 0xFF) * weight
+                    sumB += (neighbour and 0xFF) * weight
+                    weightSum += weight
+                }
+
+                val chromaBlend = denoise * shadowGate * 0.22f
+                val nr = if (weightSum > 0f) {
+                    (r + (((sumR / weightSum) - r) * chromaBlend)).coerceIn(0f, 255f)
+                } else r.toFloat()
+                val ng = if (weightSum > 0f) {
+                    (g + (((sumG / weightSum) - g) * chromaBlend)).coerceIn(0f, 255f)
+                } else g.toFloat()
+                val nb = if (weightSum > 0f) {
+                    (b + (((sumB / weightSum) - b) * chromaBlend)).coerceIn(0f, 255f)
+                } else b.toFloat()
+
+                val outR = (nr * gain).toInt().coerceIn(0, 255)
+                val outG = (ng * gain).toInt().coerceIn(0, 255)
+                val outB = (nb * gain).toInt().coerceIn(0, 255)
+                output[index] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
+            }
+        }
+
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+            it.setPixels(output, 0, width, 0, 0, width, height)
+        }
+    }
+
     private fun fallback() = Assessment(
         sceneHint = SceneHint.BALANCED,
         meanLuma = 0.5f,
