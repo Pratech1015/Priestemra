@@ -101,6 +101,15 @@ data class BackCameraOption(
     val parentLogicalId: String? = null // non-null when lens is a physical sub-camera inside a logical multi-camera
 )
 
+data class CameraControlCapabilities(
+    val supportsManualIso: Boolean = false,
+    val supportsManualShutter: Boolean = false,
+    val supportsExposureCompensation: Boolean = false,
+    val supportsManualFocus: Boolean = false,
+    val supportsRawCapture: Boolean = false,
+    val supportsFlash: Boolean = false
+)
+
 data class CameraSettings(
     val enableAiFlagshipUpscaler: Boolean = true,
     val showGridLines: Boolean = true,
@@ -152,6 +161,7 @@ data class CameraUiState(
     val isSettingsOpen: Boolean = false,
     val availableBackCameras: List<BackCameraOption> = emptyList(),
     val selectedBackCameraId: String? = null,
+    val cameraCapabilities: CameraControlCapabilities = CameraControlCapabilities(),
     val deviceProfile: DeviceCapabilityProfile? = null,
     val isHoldStillActive: Boolean = false,
     val settings: CameraSettings = CameraSettings(),
