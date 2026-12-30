@@ -68,9 +68,10 @@ kotlin {
   jvmToolchain(17)
 }
 
+val hasKeystoreProps = keystorePropsFile.exists()
 tasks.matching { it.name.startsWith("assembleRelease") || it.name.startsWith("bundleRelease") }.configureEach {
   doFirst {
-    if (!keystorePropsFile.exists()) {
+    if (!hasKeystoreProps) {
       throw GradleException(
         "Release builds require keystore.properties with storeFile, storePassword, keyAlias, and keyPassword."
       )
