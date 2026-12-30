@@ -20,8 +20,8 @@ android {
     applicationId = "com.priestemra.app"
     minSdk = 31
     targetSdk = 36
-    versionCode = 7
-    versionName = "2.5.0"
+    versionCode = 9
+    versionName = "2.7.0"
   }
 
   signingConfigs {
@@ -69,12 +69,10 @@ kotlin {
 }
 
 tasks.matching { it.name.startsWith("assembleRelease") || it.name.startsWith("bundleRelease") }.configureEach {
-  doFirst {
-    if (!keystorePropsFile.exists()) {
-      throw GradleException(
-        "Release builds require keystore.properties with storeFile, storePassword, keyAlias, and keyPassword."
-      )
-    }
+  if (!keystorePropsFile.exists()) {
+    throw GradleException(
+      "Release builds require keystore.properties with storeFile, storePassword, keyAlias, and keyPassword."
+    )
   }
 }
 

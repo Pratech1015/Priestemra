@@ -514,7 +514,7 @@ class CameraViewModel : ViewModel(), SensorEventListener {
                 _uiState.update { it.copy(activeMoreMode = MoreMode.FOOD, mode = CameraMode.PHOTO) }
             }
             else -> {
-                showToast("$moreMode.title is not available on this camera", 2200L)
+                showToast("${moreMode.title} is not available on this camera", 2200L)
             }
         }
     }

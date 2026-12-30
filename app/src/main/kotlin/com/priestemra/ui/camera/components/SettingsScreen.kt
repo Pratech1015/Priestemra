@@ -320,7 +320,7 @@ fun SettingsScreen(
 
                 OneUiInfoRow(
                     title = "About Camera",
-                    subtitle = "Priestemra Camera · On-device capture and processing"
+                    subtitle = "Priestemra v2.7.0 (Full-Res Burst Fusion)",
                 )
 
                 if (deviceProfile != null) {
