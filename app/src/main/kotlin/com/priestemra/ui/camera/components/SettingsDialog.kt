@@ -18,6 +18,8 @@ import com.priestemra.ui.theme.*
 @Composable
 fun SettingsDialog(
     settings: CameraSettings,
+    supportsHdrCapture: Boolean = false,
+    supportsHeifEncoding: Boolean = false,
     onSettingsChanged: (CameraSettings) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -67,12 +69,23 @@ fun SettingsDialog(
                     onCheckedChange = { onSettingsChanged(settings.copy(enableWatermark = it)) }
                 )
 
-                SettingToggleRow(
-                    title = "RAW (DNG) copies",
-                    subtitle = "Save uncompressed DNG alongside JPEG in Pro mode",
-                    checked = settings.enableRawDngCopies,
-                    onCheckedChange = { onSettingsChanged(settings.copy(enableRawDngCopies = it)) }
-                )
+                if (supportsHdrCapture) {
+                    SettingToggleRow(
+                        title = "Auto HDR",
+                        subtitle = "Capture and fuse exposure brackets in Photo mode",
+                        checked = settings.autoHdr,
+                        onCheckedChange = { onSettingsChanged(settings.copy(autoHdr = it)) }
+                    )
+                }
+
+                if (supportsHeifEncoding) {
+                    SettingToggleRow(
+                        title = "High efficiency pictures",
+                        subtitle = "Save photos as HEIF",
+                        checked = settings.highEfficiencyPictures,
+                        onCheckedChange = { onSettingsChanged(settings.copy(highEfficiencyPictures = it)) }
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(16.dp))
 

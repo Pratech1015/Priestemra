@@ -98,7 +98,7 @@ fun CameraScreen(
 
     LaunchedEffect(Unit) {
         viewModel.initializeSensors(context)
-        if (uiState.settings.autoCheckUpdates) {
+        if (viewModel.uiState.value.settings.autoCheckUpdates) {
             viewModel.checkForUpdates(context, userInitiated = false)
         }
         if (!hasCameraPermission) {
@@ -118,6 +118,7 @@ fun CameraScreen(
                 viewModel.showToast(message, 2600L)
                 viewModel.resetRecordingState()
             }
+            it.onHistogramUpdate = viewModel::onHistogramUpdate
         }
     }
 
@@ -135,7 +136,7 @@ fun CameraScreen(
     var previewHeight by remember { mutableStateOf(1f) }
     var previewView by remember { mutableStateOf<PreviewView?>(null) }
 
-    LaunchedEffect(uiState.isFrontCamera, uiState.selectedBackCameraId, uiState.aspectRatio) {
+    LaunchedEffect(uiState.isFrontCamera, uiState.selectedBackCameraId, uiState.aspectRatio, uiState.mode) {
         previewView?.surfaceProvider?.let { surfaceProvider ->
             cameraManager.bindCameraUseCases(
                 lifecycleOwner = lifecycleOwner,
@@ -144,9 +145,10 @@ fun CameraScreen(
                 selectedBackCameraId = uiState.selectedBackCameraId,
                 aspectRatio = uiState.aspectRatio,
                 flashMode = uiState.flashMode,
-                zoomRatio = uiState.zoomRatio
+                zoomRatio = uiState.zoomRatio,
+                mode = uiState.mode
             )
-            viewModel.refreshCameraCapabilities()
+            viewModel.onCameraUseCasesBound()
         }
     }
 
@@ -204,7 +206,8 @@ fun CameraScreen(
                                 aspectRatio = uiState.aspectRatio,
                                 flashMode = uiState.flashMode,
                                 zoomRatio = uiState.zoomRatio,
-                                onInitialized = {}
+                                mode = uiState.mode,
+                                onInitialized = { viewModel.onCameraUseCasesBound() }
                             )
                         }
                     },
@@ -823,7 +826,8 @@ fun CameraScreen(
                     deviceProfile = uiState.deviceProfile,
                     availableBackCameras = uiState.availableBackCameras,
                     selectedBackCameraId = uiState.selectedBackCameraId,
-                    supportsRawCapture = uiState.cameraCapabilities.supportsRawCapture,
+                    supportsHdrCapture = uiState.cameraCapabilities.supportsExposureCompensation,
+                    supportsHeifEncoding = uiState.supportsHeifEncoding,
                     onBackCameraSelected = { viewModel.onBackCameraSelected(it) },
                     isCheckingUpdate = uiState.isCheckingUpdate,
                     onCheckForUpdates = { viewModel.checkForUpdates(context, userInitiated = true) },

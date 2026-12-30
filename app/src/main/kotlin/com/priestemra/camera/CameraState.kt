@@ -67,8 +67,7 @@ data class ProControlState(
     val exposureCompensation: Int = 0, // In index steps (-6..+6 for -2EV..+2EV)
     val manualFocusDistance: Float = -1f, // -1f = AF, 0.0f..10.0f diopters
     val whiteBalanceKelvin: Int = 0, // 0 = Auto, else 2300K..10000K
-    val meteringMode: MeteringMode = MeteringMode.MATRIX,
-    val isRawEnabled: Boolean = false
+    val meteringMode: MeteringMode = MeteringMode.MATRIX
 ) {
     companion object {
         val ISO_VALUES = listOf(0, 50, 100, 200, 400, 800, 1600, 3200)
@@ -106,8 +105,15 @@ data class CameraControlCapabilities(
     val supportsManualShutter: Boolean = false,
     val supportsExposureCompensation: Boolean = false,
     val supportsManualFocus: Boolean = false,
-    val supportsRawCapture: Boolean = false,
-    val supportsFlash: Boolean = false
+    val supportsFlash: Boolean = false,
+    val supportsWhiteBalance: Boolean = false,
+    val supportsMetering: Boolean = false,
+    val availableWhiteBalanceKelvin: List<Int> = listOf(0),
+    val isoRange: IntRange? = null,
+    val exposureTimeRangeNs: LongRange? = null,
+    val maxFocusDiopters: Float = 0f,
+    val exposureCompensationRange: IntRange? = null,
+    val exposureCompensationStep: Float = 1f / 3f
 )
 
 data class CameraSettings(
@@ -116,7 +122,6 @@ data class CameraSettings(
     val showLevelIndicator: Boolean = true,
     val showHistogram: Boolean = false,
     val enableWatermark: Boolean = true,
-    val enableRawDngCopies: Boolean = false,
     val shutterSound: Boolean = false,
     val autoHdr: Boolean = true,
     val highEfficiencyPictures: Boolean = false,
@@ -162,11 +167,12 @@ data class CameraUiState(
     val availableBackCameras: List<BackCameraOption> = emptyList(),
     val selectedBackCameraId: String? = null,
     val cameraCapabilities: CameraControlCapabilities = CameraControlCapabilities(),
+    val supportsHeifEncoding: Boolean = false,
     val deviceProfile: DeviceCapabilityProfile? = null,
     val isHoldStillActive: Boolean = false,
     val settings: CameraSettings = CameraSettings(),
     val horizonTiltDegrees: Float = 0f,
-    val histogramData: FloatArray = FloatArray(32) { (it * 3 % 20 + 5) / 25f },
+    val histogramData: FloatArray = FloatArray(32),
     val proState: ProControlState = ProControlState(),
     val nightState: NightModeState = NightModeState(),
     val portraitState: PortraitModeState = PortraitModeState(),
