@@ -135,13 +135,11 @@ object OfflinePreprocessingIntelligence {
         val height = bitmap.height
         if (width < 3 || height < 3) return bitmap
 
-        val count = width * height
-        val source = IntArray(count)
-        bitmap.getPixels(source, 0, width, 0, 0, width, height)
-        val output = source.copyOf()
         val lift = assessment.suggestedExposureLift.coerceIn(0f, 0.16f)
         val denoise = assessment.suggestedDenoiseStrength.coerceIn(0f, 0.65f)
-        val neighbourOffsets = intArrayOf(-1, 1, -width, width)
+        val sharpenStrength = assessment.suggestedSharpenStrength.coerceIn(0f, 0.3f)
+        val lumaHistogram = IntArray(256)
+        var histogramSamples = 0
 
         fun luma(pixel: Int): Float {
             val r = (pixel shr 16) and 0xFF
@@ -150,11 +148,33 @@ object OfflinePreprocessingIntelligence {
             return (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
         }
 
+        for (y in 0 until height step 8) {
+            for (x in 0 until width step 8) {
+                lumaHistogram[(luma(bitmap.getPixel(x, y)) * 255f).toInt().coerceIn(0, 255)]++
+                histogramSamples++
+            }
+        }
+        val percentileTarget = histogramSamples / 100
+        var blackPoint = 0
+        var blackPointSamples = lumaHistogram[0]
+        while (blackPoint < 18 && blackPointSamples <= percentileTarget) {
+            blackPoint++
+            blackPointSamples += lumaHistogram[blackPoint]
+        }
+        val contrastStretch = 255f / (255 - blackPoint)
+        val outputBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        var previousRow = IntArray(width)
+        var currentRow = IntArray(width)
+        var nextRow = IntArray(width)
+        bitmap.getPixels(previousRow, 0, width, 0, 0, width, 1)
+        bitmap.getPixels(currentRow, 0, width, 0, 1, width, 1)
+        bitmap.getPixels(nextRow, 0, width, 0, 2, width, 1)
+        outputBitmap.setPixels(previousRow, 0, width, 0, 0, width, 1)
+
         for (y in 1 until height - 1) {
-            val row = y * width
+            val outputRow = currentRow.copyOf()
             for (x in 1 until width - 1) {
-                val index = row + x
-                val pixel = source[index]
+                val pixel = currentRow[x]
                 val r = (pixel shr 16) and 0xFF
                 val g = (pixel shr 8) and 0xFF
                 val b = pixel and 0xFF
@@ -170,8 +190,13 @@ object OfflinePreprocessingIntelligence {
                 var sumChromaG = 0f
                 var sumChromaB = 0f
                 var weightSum = 0f
-                for (offset in neighbourOffsets) {
-                    val neighbour = source[index + offset]
+                for (direction in 0..3) {
+                    val neighbour = when (direction) {
+                        0 -> currentRow[x - 1]
+                        1 -> currentRow[x + 1]
+                        2 -> previousRow[x]
+                        else -> nextRow[x]
+                    }
                     val neighbourLuma = luma(neighbour)
                     val difference = kotlin.math.abs(neighbourLuma - currentLuma) * 255f
                     val weight = (1f - difference / 52f).coerceIn(0f, 1f)
@@ -197,16 +222,36 @@ object OfflinePreprocessingIntelligence {
                         (sumChromaB / weightSum) * chromaBlend).coerceIn(0f, 255f)
                 } else b.toFloat()
 
-                val outR = (nr * gain).toInt().coerceIn(0, 255)
-                val outG = (ng * gain).toInt().coerceIn(0, 255)
-                val outB = (nb * gain).toInt().coerceIn(0, 255)
-                output[index] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
+                val localLuma = (
+                    luma(previousRow[x]) +
+                        luma(nextRow[x]) +
+                        luma(currentRow[x - 1]) +
+                        luma(currentRow[x + 1])
+                    ) * 63.75f
+                val edge = baseLuma - localLuma
+                val sharpen = if (abs(edge) > 3f) {
+                    (edge * sharpenStrength).coerceIn(-20f, 20f)
+                } else {
+                    0f
+                }
+                fun finishChannel(value: Float) =
+                    ((value - blackPoint) * contrastStretch * gain + sharpen).toInt().coerceIn(0, 255)
+                val outR = finishChannel(nr)
+                val outG = finishChannel(ng)
+                val outB = finishChannel(nb)
+                outputRow[x] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
+            }
+            outputBitmap.setPixels(outputRow, 0, width, 0, y, width, 1)
+            if (y < height - 2) {
+                val recycledRow = previousRow
+                previousRow = currentRow
+                currentRow = nextRow
+                nextRow = recycledRow
+                bitmap.getPixels(nextRow, 0, width, 0, y + 2, width, 1)
             }
         }
-
-        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
-            it.setPixels(output, 0, width, 0, 0, width, height)
-        }
+        outputBitmap.setPixels(nextRow, 0, width, 0, height - 1, width, 1)
+        return outputBitmap
     }
 
     private fun fallback() = Assessment(

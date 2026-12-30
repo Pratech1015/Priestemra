@@ -10,6 +10,9 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager as AndroidCameraManager
 import android.hardware.camera2.CaptureRequest
 import android.media.MediaActionSound
+import android.media.HeifWriter
+import android.media.MediaCodecList
+import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -43,16 +46,25 @@ import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 class CameraManager(private val context: Context) {
+    private data class ExposureBracketFrame(val file: File, val evOffset: Float)
 
     // Fast executor strictly for instant capture & immediate MediaStore save (~100-250ms)
     private val captureExecutor: ExecutorService = Executors.newSingleThreadExecutor()
-    // Lightweight executor for viewfinder YUV scene analysis & Lightstack rolling ring buffer
+    // Lightweight executor for viewfinder YUV scene and histogram analysis
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     // Dedicated sequential background executor for Lightstack merge & Real-ESRGAN replacement
     private val aiProcessingExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val shutterSound = MediaActionSound()
+    private val heifEncodingSupported by lazy {
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
+            codec.isEncoder && codec.supportedTypes.any { type ->
+                type.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
+            }
+        }
+    }
     private var cameraProvider: ProcessCameraProvider? = null
     private var camera: Camera? = null
     private var preview: Preview? = null
@@ -60,9 +72,12 @@ class CameraManager(private val context: Context) {
     private var imageAnalysis: ImageAnalysis? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var currentRecording: Recording? = null
+    @Volatile
+    private var hdrBracketInProgress = false
 
     var onImageSaved: ((Uri) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
+    var onHistogramUpdate: ((FloatArray) -> Unit)? = null
 
     /**
      * Enumerates ALL back-facing cameras on the device — supporting phones with 2, 3, 4, or more
@@ -193,6 +208,7 @@ class CameraManager(private val context: Context) {
         aspectRatio: AspectRatioMode = AspectRatioMode.RATIO_3_4,
         flashMode: FlashMode,
         zoomRatio: Float,
+        mode: CameraMode = CameraMode.PHOTO,
         onInitialized: () -> Unit
     ) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
@@ -216,7 +232,8 @@ class CameraManager(private val context: Context) {
                     selectedBackCameraId = selectedBackCameraId,
                     aspectRatio = aspectRatio,
                     flashMode = flashMode,
-                    zoomRatio = zoomRatio
+                    zoomRatio = zoomRatio,
+                    mode = mode
                 )
                 onInitialized()
             } catch (e: Exception) {
@@ -234,7 +251,8 @@ class CameraManager(private val context: Context) {
         selectedBackCameraId: String? = null,
         aspectRatio: AspectRatioMode = AspectRatioMode.RATIO_3_4,
         flashMode: FlashMode,
-        zoomRatio: Float
+        zoomRatio: Float,
+        mode: CameraMode = CameraMode.PHOTO
     ) {
         val provider = cameraProvider ?: return
 
@@ -310,48 +328,51 @@ class CameraManager(private val context: Context) {
             .setResolutionSelector(captureResolutionSelector)
             .build()
 
-        // VideoCapture
-        val recorder = Recorder.Builder()
-            .setQualitySelector(QualitySelector.from(Quality.HIGHEST))
-            .build()
-        videoCapture = VideoCapture.withOutput(recorder)
+        videoCapture = if (mode == CameraMode.VIDEO) {
+            val recorder = Recorder.Builder()
+                .setQualitySelector(QualitySelector.from(Quality.HIGHEST))
+                .build()
+            VideoCapture.withOutput(recorder)
+        } else {
+            null
+        }
 
-        // Lightweight ImageAnalysis for live scene luma + ZSL rolling ring buffer
-        imageAnalysis = ImageAnalysis.Builder()
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .build()
-            .also { analysis ->
-                analysis.setAnalyzer(analysisExecutor) { imageProxy ->
-                    try {
-                        LightstackEngine.ingestAnalysisFrame(imageProxy, storeInRingBuffer = false)
-                    } finally {
-                        imageProxy.close()
+        imageAnalysis = if (mode != CameraMode.VIDEO) {
+            ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+                .also { analysis ->
+                    var lastHistogramTimeMs = 0L
+                    analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                        try {
+                            LightstackEngine.ingestAnalysisFrame(imageProxy, storeInRingBuffer = false)
+                            val now = System.currentTimeMillis()
+                            if (now - lastHistogramTimeMs >= 180L) {
+                                lastHistogramTimeMs = now
+                                onHistogramUpdate?.invoke(calculateLumaHistogram(imageProxy))
+                            }
+                        } finally {
+                            imageProxy.close()
+                        }
                     }
                 }
-            }
+        } else {
+            null
+        }
+
+        val useCases = mutableListOf<UseCase>()
+        preview?.let(useCases::add)
+        imageCapture?.let(useCases::add)
+        if (mode == CameraMode.VIDEO) {
+            videoCapture?.let(useCases::add)
+        } else {
+            imageAnalysis?.let(useCases::add)
+        }
 
         try {
             provider.unbindAll()
-            try {
-                // Prefer binding all 4 use cases on capable FULL / LEVEL_3 cameras
-                camera = provider.bindToLifecycle(
-                    lifecycleOwner,
-                    cameraSelector,
-                    preview,
-                    imageCapture,
-                    videoCapture,
-                    imageAnalysis
-                )
-            } catch (_: Exception) {
-                // Fallback to 3 use cases on LIMITED cameras that reject 4 concurrent streams
-                camera = provider.bindToLifecycle(
-                    lifecycleOwner,
-                    cameraSelector,
-                    preview,
-                    imageCapture,
-                    videoCapture
-                )
-            }
+            LightstackEngine.clearRingBuffer()
+            camera = provider.bindToLifecycle(lifecycleOwner, cameraSelector, *useCases.toTypedArray())
             setZoomRatio(targetZoom)
         } catch (e: Exception) {
             Log.e(TAG, "Use case binding failed", e)
@@ -359,12 +380,11 @@ class CameraManager(private val context: Context) {
             if (!isFrontCamera && !selectedBackCameraId.isNullOrEmpty()) {
                 try {
                     provider.unbindAll()
+                    LightstackEngine.clearRingBuffer()
                     camera = provider.bindToLifecycle(
                         lifecycleOwner,
                         CameraSelector.DEFAULT_BACK_CAMERA,
-                        preview,
-                        imageCapture,
-                        videoCapture
+                        *useCases.toTypedArray()
                     )
                     setZoomRatio(targetZoom)
                     return
@@ -414,18 +434,50 @@ class CameraManager(private val context: Context) {
 
     fun getZoomState() = camera?.cameraInfo?.zoomState
 
+    private fun calculateLumaHistogram(image: ImageProxy): FloatArray {
+        val plane = image.planes.firstOrNull() ?: return FloatArray(32)
+        val buffer = plane.buffer
+        val bins = IntArray(32)
+        val xStep = (image.width / 256).coerceAtLeast(1)
+        val yStep = (image.height / 144).coerceAtLeast(1)
+        val start = buffer.position()
+        var maxBin = 0
+        var y = 0
+        while (y < image.height) {
+            var x = 0
+            while (x < image.width) {
+                val offset = start + y * plane.rowStride + x * plane.pixelStride
+                if (offset < buffer.limit()) {
+                    val luma = buffer.get(offset).toInt() and 0xFF
+                    val bin = luma ushr 3
+                    bins[bin]++
+                    maxBin = maxOf(maxBin, bins[bin])
+                }
+                x += xStep
+            }
+            y += yStep
+        }
+        if (maxBin == 0) return FloatArray(32)
+        return FloatArray(32) { bins[it].toFloat() / maxBin }
+    }
+
     @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
     fun getCameraControlCapabilities(): CameraControlCapabilities {
         val cam = camera ?: return CameraControlCapabilities()
         val cameraInfo = cam.cameraInfo
         val exposureState = cameraInfo.exposureState
+        val evRange = exposureState.exposureCompensationRange
+        val evStep = exposureState.exposureCompensationStep.toFloat().takeIf { it > 0f } ?: (1f / 3f)
         val physicalId = try {
             val extInfo = androidx.camera.camera2.interop.Camera2CameraInfo.from(cameraInfo)
             extInfo.cameraId
         } catch (_: Throwable) {
             null
         } ?: return CameraControlCapabilities(
-            supportsExposureCompensation = exposureState.isExposureCompensationSupported
+            supportsExposureCompensation = exposureState.isExposureCompensationSupported &&
+                evRange.lower < evRange.upper,
+            exposureCompensationRange = evRange,
+            exposureCompensationStep = evStep
         )
 
         return try {
@@ -435,22 +487,52 @@ class CameraManager(private val context: Context) {
                 ?: IntArray(0)
             val sensitivityRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             val exposureTimeRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            val supportsManualSensor =
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in capabilities &&
+                    sensitivityRange != null && exposureTimeRange != null
             val minFocusDistance = characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+            val awbModes = characteristics.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0)
+            val maxAeRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+            val awbPresets = listOf(
+                2800 to CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT,
+                4000 to CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT,
+                5500 to CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT,
+                6500 to CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT,
+                7500 to CaptureRequest.CONTROL_AWB_MODE_SHADE
+            )
+            val availableWhiteBalanceKelvin = listOf(0) +
+                awbPresets.map { (kelvin, mode) -> kelvin to mode }
+                    .filter { (_, mode) -> mode in awbModes }
+                    .map { (kelvin, _) -> kelvin }
 
             CameraControlCapabilities(
-                supportsManualIso = sensitivityRange != null,
-                supportsManualShutter = exposureTimeRange != null,
-                supportsExposureCompensation = exposureState.isExposureCompensationSupported,
+                supportsManualIso = supportsManualSensor,
+                supportsManualShutter = supportsManualSensor,
+                supportsExposureCompensation = exposureState.isExposureCompensationSupported &&
+                    evRange.lower < evRange.upper,
                 supportsManualFocus = (minFocusDistance ?: 0f) > 0f,
-                supportsRawCapture = capabilities.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW),
-                supportsFlash = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                supportsFlash = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true,
+                supportsWhiteBalance = availableWhiteBalanceKelvin.size > 1,
+                supportsMetering = maxAeRegions > 0 &&
+                    characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) != null,
+                availableWhiteBalanceKelvin = availableWhiteBalanceKelvin,
+                isoRange = sensitivityRange?.let { it.lower..it.upper },
+                exposureTimeRangeNs = exposureTimeRange?.let { it.lower..it.upper },
+                maxFocusDiopters = minFocusDistance ?: 0f,
+                exposureCompensationRange = evRange,
+                exposureCompensationStep = evStep
             )
         } catch (_: Throwable) {
             CameraControlCapabilities(
-                supportsExposureCompensation = exposureState.isExposureCompensationSupported
+                supportsExposureCompensation = exposureState.isExposureCompensationSupported &&
+                    evRange.lower < evRange.upper,
+                exposureCompensationRange = evRange,
+                exposureCompensationStep = evStep
             )
         }
     }
+
+    fun supportsHeifEncoding(): Boolean = heifEncodingSupported
 
     fun focusOnPoint(x: Float, y: Float, previewWidth: Float, previewHeight: Float) {
         val cam = camera ?: return
@@ -483,13 +565,23 @@ class CameraManager(private val context: Context) {
         portraitEffect: PortraitEffect = PortraitEffect.BLUR,
         activeMoreMode: MoreMode? = null,
         enableAiUpscaler: Boolean = true,
+        autoHdr: Boolean = false,
+        highEfficiencyPictures: Boolean = false,
         enableWatermark: Boolean,
         enableShutterSound: Boolean = false,
         keepUnenhancedOriginals: Boolean = true,
         onInstantSaved: (uri: Uri, willEnhanceInBackground: Boolean, originalPath: String?, plan: CapturePlan?) -> Unit,
         onEnhancementComplete: (uri: Uri, wasAiReconstructed: Boolean, pipelineNote: String?) -> Unit
     ) {
+        if (hdrBracketInProgress) {
+            onError?.invoke("HDR capture is still completing")
+            return
+        }
         val capture = imageCapture ?: return
+        val hdrRequested = autoHdr && mode == CameraMode.PHOTO &&
+            capture.flashMode == ImageCapture.FLASH_MODE_OFF &&
+            getCameraControlCapabilities().supportsExposureCompensation
+        if (hdrRequested) hdrBracketInProgress = true
 
         if (enableShutterSound) {
             playShutterSound()
@@ -521,9 +613,14 @@ class CameraManager(private val context: Context) {
                         val rotationDegrees = readExifRotationDegrees(rawTempFile)
 
                         // Save an immediate viewable copy to MediaStore so the gallery shows it INSTANTLY
-                        val initialUri = saveInitialFileToMediaStore(rawTempFile, rotationDegrees, aspectRatio)
+                        val initialUri = saveInitialFileToMediaStore(
+                            rawTempFile,
+                            rotationDegrees,
+                            aspectRatio
+                        )
                         if (initialUri == null) {
                             rawTempFile.delete()
+                            hdrBracketInProgress = false
                             ContextCompat.getMainExecutor(context).execute {
                                 onError?.invoke("Failed to create gallery entry")
                             }
@@ -536,8 +633,11 @@ class CameraManager(private val context: Context) {
                                 mode == CameraMode.NIGHT ||
                                 activeMoreMode == MoreMode.FOOD
                         val needsFilter = filter != FilterPreset.ORIGINAL && filterIntensity > 0.01f
-                        val willEnhance = mode != CameraMode.PRO &&
-                                (needsAi || needsLightstack || needsModeProcessing || needsFilter || enableWatermark)
+                        val needsHdr = hdrRequested
+                        val willEnhance = (mode != CameraMode.PRO &&
+                                (needsAi || needsLightstack || needsModeProcessing || needsFilter)) ||
+                                highEfficiencyPictures ||
+                                enableWatermark || needsHdr
 
                         // Trust rule: Keep an unenhanced original copy for instant Before/After Compare
                         val savedOriginalPath = if (willEnhance && keepUnenhancedOriginals) {
@@ -557,33 +657,48 @@ class CameraManager(private val context: Context) {
                             return
                         }
 
-                        // Enqueue heavy Lightstack merge & Real-ESRGAN AI processing asynchronously
+                        val enqueueProcessing: (List<File>, List<ExposureBracketFrame>) -> Unit =
+                            { burstFiles, bracketFrames ->
+                                aiProcessingExecutor.execute {
+                                    processAndReplaceInPlace(
+                                        targetUri = initialUri,
+                                        rawFile = rawTempFile,
+                                        rotationDegrees = rotationDegrees,
+                                        aspectRatio = aspectRatio,
+                                        mode = mode,
+                                        plan = plan,
+                                        burstFiles = burstFiles,
+                                        bracketFrames = bracketFrames,
+                                        filter = filter,
+                                        filterIntensity = filterIntensity,
+                                        portraitBlurLevel = portraitBlurLevel,
+                                        portraitEffect = portraitEffect,
+                                        activeMoreMode = activeMoreMode,
+                                        enableWatermark = enableWatermark,
+                                        highEfficiencyPictures = highEfficiencyPictures,
+                                        onEnhancementComplete = onEnhancementComplete
+                                    )
+                                }
+                            }
                         val extraFrames = if (needsLightstack && capture.flashMode == ImageCapture.FLASH_MODE_OFF) {
-                            plan.burstFrameCount - 1
+                            (plan.burstFrameCount - 1).coerceAtLeast(0)
                         } else 0
-                        captureBurst(capture, extraFrames, emptyList()) { burst ->
-                          aiProcessingExecutor.execute {
-                            processAndReplaceInPlace(
-                                targetUri = initialUri,
-                                rawFile = rawTempFile,
-                                rotationDegrees = rotationDegrees,
-                                aspectRatio = aspectRatio,
-                                mode = mode,
-                                plan = plan,
-                                burstFiles = burst,
-                                filter = filter,
-                                filterIntensity = filterIntensity,
-                                portraitBlurLevel = portraitBlurLevel,
-                                portraitEffect = portraitEffect,
-                                activeMoreMode = activeMoreMode,
-                                enableWatermark = enableWatermark,
-                                onEnhancementComplete = onEnhancementComplete
-                            )
-                          }
+                        captureBurst(capture, extraFrames, emptyList()) { burstFiles ->
+                            if (needsHdr) {
+                                captureExposureBracket(capture) { bracketFrames ->
+                                    if (bracketFrames.isEmpty()) {
+                                        onError?.invoke("HDR bracketing failed; standard photo was saved")
+                                    }
+                                    enqueueProcessing(burstFiles, bracketFrames)
+                                }
+                            } else {
+                                enqueueProcessing(burstFiles, emptyList())
+                            }
                         }
                     } catch (t: Throwable) {
                         rawTempFile.delete()
                         Log.e(TAG, "Error in instant capture save", t)
+                        hdrBracketInProgress = false
                         ContextCompat.getMainExecutor(context).execute {
                             this@CameraManager.onError?.invoke("Capture save error: ${t.localizedMessage}")
                         }
@@ -592,6 +707,7 @@ class CameraManager(private val context: Context) {
 
                 override fun onError(exception: ImageCaptureException) {
                     rawTempFile.delete()
+                    hdrBracketInProgress = false
                     Log.e(TAG, "Photo capture failed: ${exception.message}", exception)
                     ContextCompat.getMainExecutor(context).execute {
                         this@CameraManager.onError?.invoke("Capture failed: ${exception.localizedMessage}")
@@ -601,24 +717,134 @@ class CameraManager(private val context: Context) {
         )
     }
 
+    private fun captureExposureBracket(
+        capture: ImageCapture,
+        onComplete: (List<ExposureBracketFrame>) -> Unit
+    ) {
+        hdrBracketInProgress = true
+        fun complete(frames: List<ExposureBracketFrame>) {
+            hdrBracketInProgress = false
+            onComplete(frames)
+        }
+        val main = ContextCompat.getMainExecutor(context)
+        main.execute {
+            val activeCamera = camera
+            val exposure = activeCamera?.cameraInfo?.exposureState
+            if (activeCamera == null || exposure == null ||
+                !exposure.isExposureCompensationSupported
+            ) {
+                complete(emptyList())
+                return@execute
+            }
+
+            val originalIndex = exposure.exposureCompensationIndex
+            val stepEv = exposure.exposureCompensationStep.toFloat()
+            if (stepEv <= 0f) {
+                complete(emptyList())
+                return@execute
+            }
+
+            val range = exposure.exposureCompensationRange
+            val requestedIndices = listOf(
+                (originalIndex - (2f / stepEv).roundToInt()).coerceIn(range.lower, range.upper),
+                (originalIndex + (1.3f / stepEv).roundToInt()).coerceIn(range.lower, range.upper)
+            ).distinct().filter { it != originalIndex }
+
+            fun restoreAndFinish(frames: List<ExposureBracketFrame>) {
+                try {
+                    val restore = activeCamera.cameraControl.setExposureCompensationIndex(originalIndex)
+                    restore.addListener({ complete(frames) }, main)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Could not restore exposure after HDR bracket", t)
+                    complete(frames)
+                }
+            }
+
+            fun captureNext(position: Int, frames: List<ExposureBracketFrame>) {
+                if (position >= requestedIndices.size) {
+                    restoreAndFinish(frames)
+                    return
+                }
+
+                val index = requestedIndices[position]
+                val applyExposure = try {
+                    activeCamera.cameraControl.setExposureCompensationIndex(index)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Could not set HDR bracket exposure", t)
+                    captureNext(position + 1, frames)
+                    return
+                }
+
+                applyExposure.addListener({
+                    val applied = try {
+                        applyExposure.get()
+                        true
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "HDR bracket exposure request failed", t)
+                        false
+                    }
+                    if (!applied) {
+                        captureNext(position + 1, frames)
+                        return@addListener
+                    }
+
+                    val file = File(context.cacheDir, "priestemra_hdr_${UUID.randomUUID()}.jpg")
+                    try {
+                        capture.takePicture(
+                            ImageCapture.OutputFileOptions.Builder(file).build(),
+                            captureExecutor,
+                            object : ImageCapture.OnImageSavedCallback {
+                                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                                    val deltaEv = (index - originalIndex) * stepEv
+                                    main.execute {
+                                        captureNext(position + 1, frames + ExposureBracketFrame(file, deltaEv))
+                                    }
+                                }
+
+                                override fun onError(exception: ImageCaptureException) {
+                                    file.delete()
+                                    Log.w(TAG, "HDR bracket frame capture failed", exception)
+                                    main.execute { captureNext(position + 1, frames) }
+                                }
+                            }
+                        )
+                    } catch (t: Throwable) {
+                        file.delete()
+                        Log.w(TAG, "HDR bracket capture could not start", t)
+                        captureNext(position + 1, frames)
+                    }
+                }, main)
+            }
+
+            captureNext(0, emptyList())
+        }
+    }
+
     /** Takes extra full-res stills one after another; keeps whatever succeeded. */
     private fun captureBurst(capture: ImageCapture, remaining: Int, done: List<File>, onDone: (List<File>) -> Unit) {
         if (remaining <= 0) return onDone(done)
         val file = File(context.cacheDir, "priestemra_burst_${UUID.randomUUID()}.jpg")
         ContextCompat.getMainExecutor(context).execute {
-            capture.takePicture(
-                ImageCapture.OutputFileOptions.Builder(file).build(),
-                captureExecutor,
-                object : ImageCapture.OnImageSavedCallback {
-                    override fun onImageSaved(results: ImageCapture.OutputFileResults) =
-                        captureBurst(capture, remaining - 1, done + file, onDone)
+            try {
+                capture.takePicture(
+                    ImageCapture.OutputFileOptions.Builder(file).build(),
+                    captureExecutor,
+                    object : ImageCapture.OnImageSavedCallback {
+                        override fun onImageSaved(results: ImageCapture.OutputFileResults) =
+                            captureBurst(capture, remaining - 1, done + file, onDone)
 
-                    override fun onError(exception: ImageCaptureException) {
-                        file.delete()
-                        onDone(done)
+                        override fun onError(exception: ImageCaptureException) {
+                            file.delete()
+                            Log.w(TAG, "Burst frame capture failed", exception)
+                            onDone(done)
+                        }
                     }
-                }
-            )
+                )
+            } catch (t: Throwable) {
+                file.delete()
+                Log.w(TAG, "Burst frame capture could not start", t)
+                onDone(done)
+            }
         }
     }
 
@@ -718,33 +944,56 @@ class CameraManager(private val context: Context) {
                     rawFile.inputStream().use { input ->
                         input.copyTo(out)
                     }
-                }
+                } ?: throw IllegalStateException("Could not open JPEG gallery output")
             } else {
                 var decoded = decodeSafeBitmap(rawFile, maxLongEdge = 3200)
                 if (decoded != null) {
-                    if (rotationDegrees != 0) {
-                        val matrix = android.graphics.Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-                        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-                        if (rotated !== decoded) decoded.recycle()
-                        decoded = rotated
-                    }
-                    decoded = cropToAspectRatio(decoded, aspectRatio)
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        decoded.compress(Bitmap.CompressFormat.JPEG, 92, out)
-                    }
-                    decoded.recycle()
-                } else {
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        rawFile.inputStream().use { input ->
-                            input.copyTo(out)
+                    try {
+                        if (rotationDegrees != 0) {
+                            val matrix = android.graphics.Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+                            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+                            if (rotated !== decoded) decoded.recycle()
+                            decoded = rotated
                         }
+                        decoded = cropToAspectRatio(decoded, aspectRatio)
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            if (!decoded.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
+                                throw IllegalStateException("JPEG compression failed")
+                            }
+                        } ?: throw IllegalStateException("Could not open JPEG gallery output")
+                    } finally {
+                        if (!decoded.isRecycled) decoded.recycle()
                     }
+                } else {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            rawFile.inputStream().use { input -> input.copyTo(out) }
+                        } ?: throw IllegalStateException("Could not open JPEG gallery output")
                 }
             }
             return uri
         } catch (t: Throwable) {
             Log.e(TAG, "Failed writing initial photo to MediaStore", t)
+            context.contentResolver.delete(uri, null, null)
             return null
+        }
+    }
+
+    private fun writeHeif(bitmap: Bitmap, destination: File) {
+        val writer = HeifWriter.Builder(
+            destination.absolutePath,
+            bitmap.width,
+            bitmap.height,
+            HeifWriter.INPUT_MODE_BITMAP
+        ).setQuality(92).build()
+        try {
+            writer.start()
+            writer.addBitmap(bitmap)
+            writer.stop(10_000)
+        } finally {
+            writer.close()
+        }
+        if (!destination.isFile || destination.length() == 0L) {
+            throw IllegalStateException("HEIF encoder produced no output")
         }
     }
 
@@ -788,12 +1037,14 @@ class CameraManager(private val context: Context) {
         mode: CameraMode,
         plan: CapturePlan,
         burstFiles: List<File>,
+        bracketFrames: List<ExposureBracketFrame>,
         filter: FilterPreset,
         filterIntensity: Float,
         portraitBlurLevel: Int,
         portraitEffect: PortraitEffect,
         activeMoreMode: MoreMode?,
         enableWatermark: Boolean,
+        highEfficiencyPictures: Boolean,
         onEnhancementComplete: (uri: Uri, wasAiReconstructed: Boolean, pipelineNote: String?) -> Unit
     ) {
         try {
@@ -801,8 +1052,14 @@ class CameraManager(private val context: Context) {
             rawFile.delete()
 
             if (bitmap == null) {
+                burstFiles.forEach { it.delete() }
+                bracketFrames.forEach { it.file.delete() }
                 ContextCompat.getMainExecutor(context).execute {
-                    onEnhancementComplete(targetUri, false, plan.planSummary)
+                    onEnhancementComplete(
+                        targetUri,
+                        false,
+                        if (highEfficiencyPictures) "HEIF export failed; JPEG capture retained" else plan.planSummary
+                    )
                 }
                 return
             }
@@ -854,6 +1111,34 @@ class CameraManager(private val context: Context) {
                 }
             } else {
                 burstFiles.forEach { it.delete() }
+            }
+
+            if (bracketFrames.isNotEmpty() && mode == CameraMode.PHOTO) {
+                val decodedBrackets = mutableListOf<Pair<Bitmap, Float>>()
+                try {
+                    bracketFrames.forEach { bracket ->
+                        var frame = decodeSafeBitmap(bracket.file, maxLongEdge = 1600) ?: return@forEach
+                        if (rotationDegrees != 0) {
+                            val matrix = android.graphics.Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+                            val rotated = Bitmap.createBitmap(frame, 0, 0, frame.width, frame.height, matrix, true)
+                            if (rotated !== frame) frame.recycle()
+                            frame = rotated
+                        }
+                        frame = cropToAspectRatio(frame, aspectRatio)
+                        decodedBrackets += frame to bracket.evOffset
+                    }
+                    if (decodedBrackets.isNotEmpty()) {
+                        ComputationalPhotographyEngine.fuseExposureBracket(bitmap, decodedBrackets)
+                        pipelineDetail = "$pipelineDetail · HDR exposure fusion"
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "HDR fusion skipped safely: ${t.message}", t)
+                } finally {
+                    decodedBrackets.forEach { (frame, _) -> if (!frame.isRecycled) frame.recycle() }
+                    bracketFrames.forEach { it.file.delete() }
+                }
+            } else {
+                bracketFrames.forEach { it.file.delete() }
             }
 
             // 2. Mode-specific computational processing (safe against OOM on large phone sensors)
@@ -973,8 +1258,21 @@ class CameraManager(private val context: Context) {
             }
 
             // 7. Replace the exact same MediaStore entry in-place ("wt") and mark AI Reconstructed EXIF if applicable
-            replaceBitmapInMediaStore(targetUri, bitmap, wasAiReconstructed, pipelineDetail)
+            val savedProcessedOutput = replaceBitmapInMediaStore(
+                targetUri,
+                bitmap,
+                wasAiReconstructed,
+                pipelineDetail,
+                highEfficiencyPictures
+            )
             bitmap.recycle()
+            if (!savedProcessedOutput) {
+                pipelineDetail = if (highEfficiencyPictures) {
+                    "HEIF export failed; JPEG capture retained"
+                } else {
+                    "Processed image could not be saved; original capture retained"
+                }
+            }
 
             Log.i(TAG, "Async Lightstack replacement complete for $targetUri ($pipelineDetail)")
             ContextCompat.getMainExecutor(context).execute {
@@ -982,9 +1280,15 @@ class CameraManager(private val context: Context) {
             }
         } catch (t: Throwable) {
             rawFile.delete()
+            burstFiles.forEach { it.delete() }
+            bracketFrames.forEach { it.file.delete() }
             Log.e(TAG, "Error in background Lightstack pipeline", t)
             ContextCompat.getMainExecutor(context).execute {
-                onEnhancementComplete(targetUri, false, plan.planSummary)
+                onEnhancementComplete(
+                    targetUri,
+                    false,
+                    if (highEfficiencyPictures) "HEIF export failed; JPEG capture retained" else plan.planSummary
+                )
             }
         }
     }
@@ -993,18 +1297,29 @@ class CameraManager(private val context: Context) {
         uri: Uri,
         bitmap: Bitmap,
         wasAiReconstructed: Boolean = false,
-        pipelineDetail: String = ""
-    ) {
+        pipelineDetail: String = "",
+        highEfficiencyPictures: Boolean = false
+    ): Boolean {
+        var staged: File? = null
         try {
-            // Write into a cache JPEG first so we can stamp EXIF metadata cleanly before copying in-place
-            val staged = File(context.cacheDir, "priestemra_stage_${System.currentTimeMillis()}.jpg")
-            FileOutputStream(staged).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
-                out.flush()
+            val stagedFile = File(
+                context.cacheDir,
+                "priestemra_stage_${System.currentTimeMillis()}.${if (highEfficiencyPictures) "heic" else "jpg"}"
+            )
+            staged = stagedFile
+            if (highEfficiencyPictures) {
+                writeHeif(bitmap, stagedFile)
+            } else {
+                FileOutputStream(stagedFile).use { out ->
+                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)) {
+                        throw IllegalStateException("JPEG compression failed")
+                    }
+                    out.flush()
+                }
             }
-            if (wasAiReconstructed || pipelineDetail.isNotEmpty()) {
+            if (!highEfficiencyPictures && (wasAiReconstructed || pipelineDetail.isNotEmpty())) {
                 try {
-                    val exif = android.media.ExifInterface(staged.absolutePath)
+                    val exif = android.media.ExifInterface(stagedFile.absolutePath)
                     val tagText = if (wasAiReconstructed) {
                         "Priestemra Lightstack · AI Reconstructed ($pipelineDetail)"
                     } else {
@@ -1016,15 +1331,33 @@ class CameraManager(private val context: Context) {
                 } catch (_: Throwable) {
                 }
             }
-
             context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                staged.inputStream().use { input -> input.copyTo(out) }
+                stagedFile.inputStream().use { input -> input.copyTo(out) }
                 out.flush()
-            }
-            staged.delete()
+            } ?: throw IllegalStateException("Could not open processed image output")
+            stagedFile.delete()
 
             // Update MediaStore metadata so gallery apps know dimensions/size changed
             val updateValues = ContentValues().apply {
+                if (highEfficiencyPictures) {
+                    val currentName = context.contentResolver.query(
+                        uri,
+                        arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME))
+                        } else null
+                    }
+                    put(
+                        MediaStore.MediaColumns.DISPLAY_NAME,
+                        currentName?.substringBeforeLast('.')?.plus(".heic")
+                            ?: "Priestemra_${System.currentTimeMillis()}.heic"
+                    )
+                    put(MediaStore.MediaColumns.MIME_TYPE, "image/heic")
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     put(MediaStore.MediaColumns.WIDTH, bitmap.width)
                     put(MediaStore.MediaColumns.HEIGHT, bitmap.height)
@@ -1033,17 +1366,25 @@ class CameraManager(private val context: Context) {
             }
             context.contentResolver.update(uri, updateValues, null, null)
             context.contentResolver.notifyChange(uri, null)
+            return true
         } catch (t: Throwable) {
             Log.e(TAG, "Failed replacing MediaStore image in-place: $uri", t)
+            staged?.delete()
+            return false
         }
     }
 
-    fun startVideoRecording(onVideoSaved: (Uri) -> Unit, onDurationUpdate: (Int) -> Unit): Boolean {
+    fun startVideoRecording(
+        enableShutterSound: Boolean = false,
+        onVideoSaved: (Uri) -> Unit,
+        onDurationUpdate: (Int) -> Unit
+    ): Boolean {
         val video = videoCapture
         if (video == null) {
             onError?.invoke("Video recording is not available for the active camera")
             return false
         }
+        if (enableShutterSound) playShutterSound()
         val name = SimpleDateFormat(FILENAME_FORMAT, Locale.US).format(System.currentTimeMillis())
         val contentValues = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "Priestemra_VID_$name.mp4")
@@ -1097,43 +1438,103 @@ class CameraManager(private val context: Context) {
 
     @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
     fun applyProSettings(state: ProControlState) {
-        val control = camera?.cameraControl ?: return
+        val activeCamera = camera ?: return
+        val cameraInfo = activeCamera.cameraInfo
+        val control = activeCamera.cameraControl
         val camera2Control = Camera2CameraControl.from(control)
         val capabilities = getCameraControlCapabilities()
+        val cameraId = Camera2CameraInfo.from(cameraInfo).cameraId
+        val characteristics = try {
+            (context.getSystemService(Context.CAMERA_SERVICE) as AndroidCameraManager)
+                .getCameraCharacteristics(cameraId)
+        } catch (_: Throwable) {
+            null
+        }
 
         val optionsBuilder = CaptureRequestOptions.Builder()
+        optionsBuilder.clearCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE)
+        optionsBuilder.clearCaptureRequestOption(CaptureRequest.CONTROL_AE_REGIONS)
+        optionsBuilder.clearCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY)
+        optionsBuilder.clearCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME)
+        optionsBuilder.clearCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE)
+        optionsBuilder.clearCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE)
 
         val manualIso = state.iso > 0 && capabilities.supportsManualIso
         val manualShutter = state.shutterSpeedIndex > 0 && capabilities.supportsManualShutter
+        val manualExposure = manualIso || manualShutter
 
-        if (manualIso) {
+        if (manualExposure && capabilities.isoRange != null && capabilities.exposureTimeRangeNs != null) {
             optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-            optionsBuilder.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, state.iso)
-        } else if (manualShutter) {
-            optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            val isoValue = (if (state.iso > 0) state.iso else capabilities.isoRange.first)
+                .coerceIn(capabilities.isoRange.first, capabilities.isoRange.last)
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, isoValue)
         } else {
             optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
         }
 
-        if (manualShutter) {
+        if (manualExposure && capabilities.exposureTimeRangeNs != null) {
             val speedLabel = ProControlState.SHUTTER_SPEEDS.getOrNull(state.shutterSpeedIndex)
-            val exposureNs = parseShutterSpeedToNanoseconds(speedLabel)
-            if (exposureNs > 0) {
-                optionsBuilder.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs)
-            }
+            val exposureNs = parseShutterSpeedToNanoseconds(speedLabel).takeIf { it > 0L } ?: 16_666_667L
+            val clampedExposureNs = exposureNs.coerceIn(
+                capabilities.exposureTimeRangeNs.first,
+                capabilities.exposureTimeRangeNs.last
+            )
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, clampedExposureNs)
         }
 
         // EV Compensation
         if (capabilities.supportsExposureCompensation) {
-            control.setExposureCompensationIndex(state.exposureCompensation)
+            val exposureIndex = capabilities.exposureCompensationRange?.let {
+                state.exposureCompensation.coerceIn(it.first, it.last)
+            } ?: state.exposureCompensation
+            control.setExposureCompensationIndex(exposureIndex)
         }
 
         // Manual Focus
         if (state.manualFocusDistance >= 0f && capabilities.supportsManualFocus) {
             optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-            optionsBuilder.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, state.manualFocusDistance)
+            optionsBuilder.setCaptureRequestOption(
+                CaptureRequest.LENS_FOCUS_DISTANCE,
+                state.manualFocusDistance.coerceIn(0f, capabilities.maxFocusDiopters)
+            )
         } else if (capabilities.supportsManualFocus) {
             optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        }
+
+        if (capabilities.supportsWhiteBalance) {
+            val requestedAwb = when (state.whiteBalanceKelvin) {
+                0 -> CaptureRequest.CONTROL_AWB_MODE_AUTO
+                in 1..3200 -> CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
+                in 3201..4500 -> CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT
+                in 4501..5800 -> CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
+                in 5801..7000 -> CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
+                else -> CaptureRequest.CONTROL_AWB_MODE_SHADE
+            }
+            val availableModes = characteristics?.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)
+                ?: intArrayOf(CaptureRequest.CONTROL_AWB_MODE_AUTO)
+            val selectedAwb = if (requestedAwb in availableModes) {
+                requestedAwb
+            } else {
+                CaptureRequest.CONTROL_AWB_MODE_AUTO
+            }
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, selectedAwb)
+        }
+
+        if (capabilities.supportsMetering && state.meteringMode != MeteringMode.MATRIX) {
+            val activeArray = characteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            if (activeArray != null) {
+                val share = if (state.meteringMode == MeteringMode.SPOT) 0.1f else 0.5f
+                val width = (activeArray.width() * share).toInt().coerceAtLeast(1)
+                val height = (activeArray.height() * share).toInt().coerceAtLeast(1)
+                val region = android.hardware.camera2.params.MeteringRectangle(
+                    (activeArray.width() - width) / 2,
+                    (activeArray.height() - height) / 2,
+                    width,
+                    height,
+                    android.hardware.camera2.params.MeteringRectangle.METERING_WEIGHT_MAX
+                )
+                optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+            }
         }
 
         camera2Control.setCaptureRequestOptions(optionsBuilder.build())

@@ -39,7 +39,8 @@ fun SettingsScreen(
     deviceProfile: DeviceCapabilityProfile? = null,
     availableBackCameras: List<BackCameraOption> = emptyList(),
     selectedBackCameraId: String? = null,
-    supportsRawCapture: Boolean = false,
+    supportsHdrCapture: Boolean = false,
+    supportsHeifEncoding: Boolean = false,
     onBackCameraSelected: (String) -> Unit = {},
     isCheckingUpdate: Boolean = false,
     onCheckForUpdates: () -> Unit = {},
@@ -123,15 +124,16 @@ fun SettingsScreen(
 
                 OneUiDividerLine()
 
-                OneUiToggleRow(
-                    title = "Auto HDR",
-                    subtitle = "Unavailable — multi-frame HDR is not exposed by this camera session",
-                    checked = false,
-                    enabled = false,
-                    onCheckedChange = {}
-                )
+                if (supportsHdrCapture) {
+                    OneUiToggleRow(
+                        title = "Auto HDR",
+                        subtitle = "Capture exposure brackets and fuse highlights and shadows in Photo mode",
+                        checked = settings.autoHdr,
+                        onCheckedChange = { onSettingsChanged(settings.copy(autoHdr = it)) }
+                    )
 
-                OneUiDividerLine()
+                    OneUiDividerLine()
+                }
 
                 OneUiToggleRow(
                     title = "Watermark",
@@ -195,14 +197,6 @@ fun SettingsScreen(
             // SECTION 2: PICTURES
             OneUiSectionTitle("PICTURES")
             OneUiCardContainer {
-                OneUiClickableRow(
-                    title = "Swipe Shutter button to",
-                    subtitle = "Take burst shot",
-                    onClick = {}
-                )
-
-                OneUiDividerLine()
-
                 OneUiToggleRow(
                     title = "Keep unenhanced originals",
                     subtitle = "Save original shot for instant Before/After Compare in the gallery viewer",
@@ -212,23 +206,14 @@ fun SettingsScreen(
 
                 OneUiDividerLine()
 
-                OneUiToggleRow(
-                    title = "High efficiency pictures",
-                    subtitle = "Unavailable — HEIF capture is not supported by the active capture session",
-                    checked = false,
-                    enabled = false,
-                    onCheckedChange = {}
-                )
-
-                OneUiDividerLine()
-
-                OneUiToggleRow(
-                    title = "RAW (DNG) copies",
-                    subtitle = "Unavailable — DNG capture is not implemented in the active capture session",
-                    checked = false,
-                    enabled = false,
-                    onCheckedChange = {}
-                )
+                if (supportsHeifEncoding) {
+                    OneUiToggleRow(
+                        title = "High efficiency pictures",
+                        subtitle = "Save photos as HEIF to reduce storage use",
+                        checked = settings.highEfficiencyPictures,
+                        onCheckedChange = { onSettingsChanged(settings.copy(highEfficiencyPictures = it)) }
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(20.dp))
@@ -333,30 +318,26 @@ fun SettingsScreen(
 
                 OneUiDividerLine()
 
-                OneUiClickableRow(
+                OneUiInfoRow(
                     title = "About Camera",
                     subtitle = "Priestemra v2.7.0 (Full-Res Burst Fusion)",
-                    onClick = {}
                 )
 
                 if (deviceProfile != null) {
                     OneUiDividerLine()
 
-                    OneUiClickableRow(
+                    OneUiInfoRow(
                         title = "Device Intelligence Tier: ${deviceProfile.tier.label}",
                         subtitle = "${deviceProfile.totalRamMb} MB RAM · ${deviceProfile.zslMode.label} · " +
-                            (if (deviceProfile.supportsRawCapture) "RAW16" else "YUV/JPEG") +
-                            (if (deviceProfile.supportsUltraHdrDisplay) " · Ultra HDR" else ""),
-                        onClick = {}
+                            "${deviceProfile.backCameraCount} rear cameras",
                     )
                 }
 
                 OneUiDividerLine()
 
-                OneUiClickableRow(
-                    title = "Open source licenses",
-                    subtitle = "CameraX, Jetpack Compose, LiteRT / TFLite",
-                    onClick = {}
+                OneUiInfoRow(
+                    title = "Included open-source libraries",
+                    subtitle = "CameraX, Jetpack Compose, LiteRT / TFLite"
                 )
             }
         }
@@ -492,6 +473,33 @@ private fun OneUiClickableRow(
             tint = SamsungWhite40,
             modifier = Modifier.size(20.dp)
         )
+    }
+}
+
+@Composable
+private fun OneUiInfoRow(
+    title: String,
+    subtitle: String
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 16.dp)
+    ) {
+        Text(
+            text = title,
+            color = SamsungWhite,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Medium
+        )
+        if (subtitle.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                color = SamsungWhite60,
+                fontSize = 13.sp
+            )
+        }
     }
 }
 

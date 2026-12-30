@@ -4,6 +4,144 @@ import android.graphics.*
 import kotlin.math.*
 
 object ComputationalPhotographyEngine {
+    private data class BracketAlignment(val dx: Int, val dy: Int, val error: Float)
+
+    /**
+     * Fuses exposure-compensated frames into [base] without averaging moving pixels.
+     * Bracket rows are sampled at the base resolution to avoid allocating additional
+     * full-resolution bitmaps when camera images are large.
+     */
+    fun fuseExposureBracket(
+        base: Bitmap,
+        bracketFrames: List<Pair<Bitmap, Float>>
+    ) {
+        val width = base.width
+        val height = base.height
+        val baseRow = IntArray(width)
+        val referenceRow = IntArray(width)
+        val frameRows = bracketFrames.map { IntArray(it.first.width) }
+        val alignments = bracketFrames.map { (frame, evOffset) ->
+            findBracketAlignment(base, frame, evOffset)
+        }
+
+        for (y in 0 until height) {
+            base.getPixels(baseRow, 0, width, 0, y, width, 1)
+            baseRow.copyInto(referenceRow)
+            bracketFrames.forEachIndexed { frameIndex, (frame, evOffset) ->
+                if (frame.isRecycled || frame.width <= 0 || frame.height <= 0) return@forEachIndexed
+                val alignment = alignments[frameIndex] ?: return@forEachIndexed
+                val baseY = y + alignment.dy
+                if (baseY !in 0 until height) return@forEachIndexed
+                val frameY = (baseY.toLong() * frame.height / height).toInt()
+                    .coerceIn(0, frame.height - 1)
+                val frameRow = frameRows[frameIndex]
+                frame.getPixels(frameRow, 0, frame.width, 0, frameY, frame.width, 1)
+                val exposureRatio = 2.0.pow(evOffset.toDouble()).toFloat().coerceIn(0.125f, 8f).pow(0.45f)
+                val underexposed = evOffset < 0f
+
+                for (x in 0 until width) {
+                    val baseX = x + alignment.dx
+                    if (baseX !in 0 until width) continue
+                    val reference = referenceRow[x]
+                    val current = baseRow[x]
+                    val frameX = (baseX.toLong() * frame.width / width).toInt()
+                        .coerceIn(0, frame.width - 1)
+                    val q = frameRow[frameX]
+                    val referenceLuma = ((reference shr 16 and 0xFF) * 0.299f +
+                        (reference shr 8 and 0xFF) * 0.587f + (reference and 0xFF) * 0.114f)
+                    val bracketLuma = ((q shr 16 and 0xFF) * 0.299f +
+                        (q shr 8 and 0xFF) * 0.587f + (q and 0xFF) * 0.114f)
+                    val expected = referenceLuma * exposureRatio
+                    if (kotlin.math.abs(bracketLuma - expected) > maxOf(18f, expected * 0.55f)) continue
+
+                    val amount = if (underexposed) {
+                        ((referenceLuma - 185f) / 70f).coerceIn(0f, 1f) * 0.6f
+                    } else {
+                        ((75f - referenceLuma) / 75f).coerceIn(0f, 1f) * 0.4f
+                    }
+                    if (amount <= 0f) continue
+
+                    fun channel(shift: Int): Int {
+                        val existing = (current shr shift) and 0xFF
+                        val exposed = ((q shr shift) and 0xFF) / exposureRatio
+                        val recovered = if (underexposed && exposed > 200f) {
+                            200f + (exposed - 200f) * 0.4f
+                        } else {
+                            exposed
+                        }
+                        return (existing + (recovered - existing) * amount).toInt().coerceIn(0, 255)
+                    }
+                    baseRow[x] = (0xFF shl 24) or (channel(16) shl 16) or
+                        (channel(8) shl 8) or channel(0)
+                }
+            }
+            base.setPixels(baseRow, 0, width, 0, y, width, 1)
+        }
+    }
+
+    private fun findBracketAlignment(
+        base: Bitmap,
+        frame: Bitmap,
+        evOffset: Float
+    ): BracketAlignment? {
+        val width = base.width
+        val height = base.height
+        val ratio = 2.0.pow(evOffset.toDouble()).toFloat().coerceIn(0.125f, 8f)
+        val stride = maxOf(6, maxOf(width, height) / 240)
+        val searchRadius = minOf(36, stride * 2)
+        val searchStep = maxOf(2, stride / 2)
+        var best = BracketAlignment(0, 0, Float.MAX_VALUE)
+        var bestDisplacement = Int.MAX_VALUE
+
+        for (dy in -searchRadius..searchRadius step searchStep) {
+            for (dx in -searchRadius..searchRadius step searchStep) {
+                var error = 0f
+                var samples = 0
+                val top = height / 5
+                val bottom = height - top
+                val left = width / 5
+                val right = width - left
+                var y = top
+                while (y < bottom) {
+                    val sampleY = y + dy
+                    if (sampleY in 0 until height) {
+                        var x = left
+                        while (x < right) {
+                            val sampleX = x + dx
+                            if (sampleX in 0 until width) {
+                                val reference = luma(base.getPixel(x, y))
+                                val exposed = luma(frame.getPixel(
+                                    (sampleX.toLong() * frame.width / width).toInt(),
+                                    (sampleY.toLong() * frame.height / height).toInt()
+                                ))
+                                if (reference in 10f..235f && exposed in 8f..245f) {
+                                    error += kotlin.math.abs(reference - exposed / ratio.pow(0.45f))
+                                    samples++
+                                }
+                            }
+                            x += stride * 2
+                        }
+                    }
+                    y += stride * 2
+                }
+                if (samples > 24) {
+                    val meanError = error / samples
+                    val displacement = kotlin.math.abs(dx) + kotlin.math.abs(dy)
+                    if (meanError < best.error - 0.5f ||
+                        (kotlin.math.abs(meanError - best.error) <= 0.5f && displacement < bestDisplacement)
+                    ) {
+                        best = BracketAlignment(dx, dy, meanError)
+                        bestDisplacement = displacement
+                    }
+                }
+            }
+        }
+        return best.takeIf { it.error < 38f }
+    }
+
+    private fun luma(pixel: Int): Float =
+        ((pixel shr 16 and 0xFF) * 0.299f +
+            (pixel shr 8 and 0xFF) * 0.587f + (pixel and 0xFF) * 0.114f)
 
     /**
      * HDR Exposure Fusion: Combines bracketed frames (-EV, 0EV, +EV) into a high-dynamic-range image.

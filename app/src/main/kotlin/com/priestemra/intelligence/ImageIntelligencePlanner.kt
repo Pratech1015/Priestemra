@@ -4,7 +4,6 @@ import com.priestemra.camera.CameraMode
 import com.priestemra.camera.MoreMode
 
 enum class IngestionPipeline {
-    RAW_PIPELINE,
     YUV_PIPELINE,
     JPEG_PIPELINE
 }
@@ -31,7 +30,7 @@ data class CapturePlan(
  * one deterministic execution plan (frames, Lightstack merge, AI crop budget, color science).
  *
  * Notice:
- * - PRO mode bypasses computational enhancement & AI (raw sensor look).
+ * - PRO mode bypasses computational enhancement & AI (unprocessed JPEG capture).
  * - Burst frame counts dynamically adapt (1, 2, 3, 4, 6, or 8 only when justified on Ultra).
  * - Real-ESRGAN is reserved for zoomed crops, compact sensors, or low-res inputs within a time/RAM budget.
  */
@@ -50,7 +49,7 @@ object ImageIntelligencePlanner {
             return CapturePlan(
                 deviceTier = profile.tier,
                 zslMode = profile.zslMode,
-                ingestion = if (profile.supportsRawCapture) IngestionPipeline.RAW_PIPELINE else IngestionPipeline.JPEG_PIPELINE,
+                ingestion = IngestionPipeline.JPEG_PIPELINE,
                 burstFrameCount = 1,
                 shouldShowHoldStillRing = false,
                 runLightstackMerge = false,
@@ -60,7 +59,7 @@ object ImageIntelligencePlanner {
                 aiBlendStrength = 0f,
                 baseColorScienceOn = false,
                 isThermalThrottled = isThermalThrottled,
-                planSummary = "PRO Raw Pipeline (unprocessed)"
+                planSummary = "PRO JPEG Pipeline (unprocessed)"
             )
         }
 

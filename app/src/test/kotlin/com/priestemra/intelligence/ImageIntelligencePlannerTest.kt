@@ -42,6 +42,8 @@ class ImageIntelligencePlannerTest {
         assertFalse(plan.runLightstackMerge)
         assertFalse(plan.runAiReconstruction)
         assertFalse(plan.baseColorScienceOn)
+        assertEquals(IngestionPipeline.JPEG_PIPELINE, plan.ingestion)
+        assertTrue(plan.planSummary.contains("JPEG"))
     }
 
     @Test

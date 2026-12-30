@@ -23,7 +23,6 @@ class SettingsRepository(context: Context) {
             showLevelIndicator = prefs.getBoolean(KEY_LEVEL_INDICATOR, true),
             showHistogram = prefs.getBoolean(KEY_HISTOGRAM, false),
             enableWatermark = prefs.getBoolean(KEY_WATERMARK, true),
-            enableRawDngCopies = prefs.getBoolean(KEY_RAW_DNG, false),
             shutterSound = prefs.getBoolean(KEY_SHUTTER_SOUND, false),
             autoHdr = prefs.getBoolean(KEY_AUTO_HDR, true),
             highEfficiencyPictures = prefs.getBoolean(KEY_HIGH_EFFICIENCY, false),
@@ -43,7 +42,6 @@ class SettingsRepository(context: Context) {
             .putBoolean(KEY_LEVEL_INDICATOR, settings.showLevelIndicator)
             .putBoolean(KEY_HISTOGRAM, settings.showHistogram)
             .putBoolean(KEY_WATERMARK, settings.enableWatermark)
-            .putBoolean(KEY_RAW_DNG, settings.enableRawDngCopies)
             .putBoolean(KEY_SHUTTER_SOUND, settings.shutterSound)
             .putBoolean(KEY_AUTO_HDR, settings.autoHdr)
             .putBoolean(KEY_HIGH_EFFICIENCY, settings.highEfficiencyPictures)
@@ -163,7 +161,6 @@ class SettingsRepository(context: Context) {
         private const val KEY_LEVEL_INDICATOR = "show_level_indicator"
         private const val KEY_HISTOGRAM = "show_histogram"
         private const val KEY_WATERMARK = "enable_watermark"
-        private const val KEY_RAW_DNG = "enable_raw_dng"
         private const val KEY_SHUTTER_SOUND = "shutter_sound"
         private const val KEY_AUTO_HDR = "auto_hdr"
         private const val KEY_HIGH_EFFICIENCY = "high_efficiency"

@@ -65,30 +65,36 @@ fun ProControls(
                     ProControl.ISO -> {
                         IsoSelector(
                             currentIso = state.iso,
+                            isoRange = capabilities.isoRange,
                             onIsoSelected = onIsoChanged
                         )
                     }
                     ProControl.SPEED -> {
                         ShutterSpeedSelector(
                             currentIndex = state.shutterSpeedIndex,
+                            exposureTimeRangeNs = capabilities.exposureTimeRangeNs,
                             onSpeedSelected = onShutterSpeedChanged
                         )
                     }
                     ProControl.EV -> {
                         EvSlider(
                             currentStep = state.exposureCompensation,
+                            compensationRange = capabilities.exposureCompensationRange,
+                            compensationStep = capabilities.exposureCompensationStep,
                             onEvStepChanged = onEvChanged
                         )
                     }
                     ProControl.FOCUS -> {
                         FocusSlider(
                             currentDistance = state.manualFocusDistance,
+                            maxDistance = capabilities.maxFocusDiopters,
                             onFocusChanged = onFocusChanged
                         )
                     }
                     ProControl.WB -> {
                         WbSelector(
                             currentKelvin = state.whiteBalanceKelvin,
+                            availableKelvin = capabilities.availableWhiteBalanceKelvin,
                             onWbSelected = onWbChanged
                         )
                     }
@@ -120,9 +126,11 @@ fun ProControls(
                 when (control) {
                     ProControl.ISO -> capabilities.supportsManualIso
                     ProControl.SPEED -> capabilities.supportsManualShutter
-                    ProControl.EV -> capabilities.supportsExposureCompensation
+                    ProControl.EV -> capabilities.supportsExposureCompensation &&
+                        state.iso == 0 && state.shutterSpeedIndex == 0
                     ProControl.FOCUS -> capabilities.supportsManualFocus
-                    ProControl.WB, ProControl.METERING -> false
+                    ProControl.WB -> capabilities.supportsWhiteBalance
+                    ProControl.METERING -> capabilities.supportsMetering
                 }
             }.forEach { control ->
                 val isSelected = state.selectedControl == control
@@ -130,7 +138,7 @@ fun ProControls(
                     ProControl.ISO -> if (state.iso == 0) "AUTO" else "${state.iso}"
                     ProControl.SPEED -> ProControlState.SHUTTER_SPEEDS[state.shutterSpeedIndex]
                     ProControl.EV -> {
-                        val ev = state.exposureCompensation * 0.33f
+                        val ev = state.exposureCompensation * capabilities.exposureCompensationStep
                         if (state.exposureCompensation == 0) "0.0" else String.format("%+.1f", ev)
                     }
                     ProControl.FOCUS -> if (state.manualFocusDistance < 0f) "AF" else "MF"
@@ -173,13 +181,16 @@ fun ProControls(
 @Composable
 private fun IsoSelector(
     currentIso: Int,
+    isoRange: IntRange?,
     onIsoSelected: (Int) -> Unit
 ) {
+    val values = (listOf(0) + ProControlState.ISO_VALUES.filter { it > 0 && isoRange?.contains(it) == true } +
+        listOfNotNull(isoRange?.first, isoRange?.last)).distinct().sorted()
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        itemsIndexed(ProControlState.ISO_VALUES) { _, iso ->
+        itemsIndexed(values) { _, iso ->
             val isSelected = iso == currentIso
             val label = if (iso == 0) "AUTO" else "$iso"
             Box(
@@ -204,13 +215,18 @@ private fun IsoSelector(
 @Composable
 private fun ShutterSpeedSelector(
     currentIndex: Int,
+    exposureTimeRangeNs: LongRange?,
     onSpeedSelected: (Int) -> Unit
 ) {
+    val speeds = ProControlState.SHUTTER_SPEEDS.mapIndexed { index, label -> index to label }
+        .filter { (index, label) ->
+            index == 0 || exposureTimeRangeNs?.contains(shutterSpeedNanos(label)) == true
+        }
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        itemsIndexed(ProControlState.SHUTTER_SPEEDS) { index, speed ->
+        itemsIndexed(speeds) { _, (index, speed) ->
             val isSelected = index == currentIndex
             Box(
                 modifier = Modifier
@@ -234,11 +250,15 @@ private fun ShutterSpeedSelector(
 @Composable
 private fun EvSlider(
     currentStep: Int,
+    compensationRange: IntRange?,
+    compensationStep: Float,
     onEvStepChanged: (Int) -> Unit
 ) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        val ev = currentStep * 0.33f
+        val ev = currentStep * compensationStep
         val display = if (currentStep == 0) "0.0 EV" else String.format("%+.1f EV", ev)
+        val lower = compensationRange?.first ?: -6
+        val upper = compensationRange?.last ?: 6
         Text(
             text = display,
             color = SamsungYellow,
@@ -248,8 +268,8 @@ private fun EvSlider(
         Slider(
             value = currentStep.toFloat(),
             onValueChange = { onEvStepChanged(it.toInt()) },
-            valueRange = -6f..6f,
-            steps = 11,
+            valueRange = lower.toFloat()..upper.toFloat(),
+            steps = (upper - lower - 1).coerceAtLeast(0),
             colors = SliderDefaults.colors(
                 thumbColor = SamsungYellow,
                 activeTrackColor = SamsungYellow,
@@ -263,26 +283,28 @@ private fun EvSlider(
 @Composable
 private fun FocusSlider(
     currentDistance: Float,
+    maxDistance: Float,
     onFocusChanged: (Float) -> Unit
 ) {
+    val maxFocus = maxDistance.coerceAtLeast(0.1f)
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text("Macro", color = SamsungWhite60, fontSize = 11.sp)
+            Text("Infinity", color = SamsungWhite60, fontSize = 11.sp)
             Text(
                 text = if (currentDistance < 0f) "AUTO FOCUS" else "MANUAL: ${String.format("%.1f", currentDistance)}",
                 color = SamsungYellow,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold
             )
-            Text("Infinity", color = SamsungWhite60, fontSize = 11.sp)
+            Text("Macro", color = SamsungWhite60, fontSize = 11.sp)
         }
         Slider(
             value = if (currentDistance < 0f) 0f else currentDistance,
             onValueChange = { onFocusChanged(it) },
-            valueRange = 0f..10f,
+            valueRange = 0f..maxFocus,
             colors = SliderDefaults.colors(
                 thumbColor = SamsungYellow,
                 activeTrackColor = SamsungYellow,
@@ -293,16 +315,29 @@ private fun FocusSlider(
     }
 }
 
+private fun shutterSpeedNanos(speed: String): Long {
+    return try {
+        when {
+            speed.startsWith("1/") -> 1_000_000_000L / speed.substring(2).toLong()
+            speed.endsWith("s") -> speed.dropLast(1).toDouble().let { (it * 1_000_000_000L).toLong() }
+            else -> 0L
+        }
+    } catch (_: NumberFormatException) {
+        0L
+    }
+}
+
 @Composable
 private fun WbSelector(
     currentKelvin: Int,
+    availableKelvin: List<Int>,
     onWbSelected: (Int) -> Unit
 ) {
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        itemsIndexed(ProControlState.WB_PRESETS) { _, kelvin ->
+        itemsIndexed(availableKelvin) { _, kelvin ->
             val isSelected = kelvin == currentKelvin
             val label = if (kelvin == 0) "AUTO" else "${kelvin}K"
             Box(

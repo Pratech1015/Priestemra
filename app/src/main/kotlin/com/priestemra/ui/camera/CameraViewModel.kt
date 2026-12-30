@@ -102,8 +102,61 @@ class CameraViewModel : ViewModel(), SensorEventListener {
     }
 
     fun refreshCameraCapabilities() {
+        val capabilities = cameraManager?.getCameraControlCapabilities() ?: CameraControlCapabilities()
+        val supportsHeifEncoding = cameraManager?.supportsHeifEncoding() == true
         _uiState.update {
-            it.copy(cameraCapabilities = cameraManager?.getCameraControlCapabilities() ?: CameraControlCapabilities())
+            val pro = it.proState
+            val iso = if (pro.iso == 0 || capabilities.isoRange?.contains(pro.iso) == true) pro.iso else 0
+            val shutterIndex = pro.shutterSpeedIndex.takeIf { index ->
+                index == 0 || (index in ProControlState.SHUTTER_SPEEDS.indices &&
+                    capabilities.exposureTimeRangeNs?.contains(
+                        shutterSpeedNanos(ProControlState.SHUTTER_SPEEDS[index])
+                    ) == true)
+            } ?: 0
+            val ev = capabilities.exposureCompensationRange?.let {
+                pro.exposureCompensation.coerceIn(it.first, it.last)
+            } ?: 0
+            val focus = if (capabilities.supportsManualFocus && pro.manualFocusDistance >= 0f) {
+                pro.manualFocusDistance.coerceIn(0f, capabilities.maxFocusDiopters)
+            } else {
+                -1f
+            }
+            val selectedSupported = when (pro.selectedControl) {
+                ProControl.ISO -> capabilities.supportsManualIso
+                ProControl.SPEED -> capabilities.supportsManualShutter
+                ProControl.EV -> capabilities.supportsExposureCompensation &&
+                    iso == 0 && shutterIndex == 0
+                ProControl.FOCUS -> capabilities.supportsManualFocus
+                ProControl.WB -> capabilities.supportsWhiteBalance
+                ProControl.METERING -> capabilities.supportsMetering
+                null -> true
+            }
+            val whiteBalance = pro.whiteBalanceKelvin.takeIf {
+                it in capabilities.availableWhiteBalanceKelvin
+            } ?: 0
+            it.copy(
+                cameraCapabilities = capabilities,
+                supportsHeifEncoding = supportsHeifEncoding,
+                proState = pro.copy(
+                    selectedControl = pro.selectedControl.takeIf { selectedSupported },
+                    iso = iso,
+                    shutterSpeedIndex = shutterIndex,
+                    exposureCompensation = ev,
+                    manualFocusDistance = focus,
+                    whiteBalanceKelvin = whiteBalance
+                )
+            )
+        }
+    }
+
+    fun onHistogramUpdate(data: FloatArray) {
+        _uiState.update { it.copy(histogramData = data.copyOf()) }
+    }
+
+    fun onCameraUseCasesBound() {
+        refreshCameraCapabilities()
+        if (_uiState.value.mode == CameraMode.PRO) {
+            cameraManager?.applyProSettings(_uiState.value.proState)
         }
     }
 
@@ -184,6 +237,8 @@ class CameraViewModel : ViewModel(), SensorEventListener {
 
         if (newMode == CameraMode.PRO) {
             cameraManager?.applyProSettings(_uiState.value.proState)
+        } else {
+            cameraManager?.applyProSettings(ProControlState())
         }
         refreshCameraCapabilities()
     }
@@ -510,11 +565,7 @@ class CameraViewModel : ViewModel(), SensorEventListener {
     }
 
     fun onSettingsChanged(settings: CameraSettings) {
-        val sanitized = settings.copy(
-            enableRawDngCopies = false,
-            autoHdr = false,
-            highEfficiencyPictures = false
-        )
+        val sanitized = settings
         _uiState.update { it.copy(settings = sanitized) }
         settingsRepository?.saveSettings(sanitized)
     }
@@ -588,6 +639,8 @@ class CameraViewModel : ViewModel(), SensorEventListener {
             portraitEffect = state.portraitState.effect,
             activeMoreMode = state.activeMoreMode,
             enableAiUpscaler = state.settings.enableAiFlagshipUpscaler,
+            autoHdr = state.settings.autoHdr,
+            highEfficiencyPictures = state.settings.highEfficiencyPictures,
             enableWatermark = state.settings.enableWatermark,
             enableShutterSound = state.settings.shutterSound,
             keepUnenhancedOriginals = state.settings.keepUnenhancedOriginals,
@@ -619,9 +672,17 @@ class CameraViewModel : ViewModel(), SensorEventListener {
                         lastPipelineNote = pipelineNote ?: current.lastPipelineNote
                     )
                 }
+                val saveFailure = pipelineNote?.takeIf {
+                    it.contains("export failed", ignoreCase = true) ||
+                        it.contains("could not be saved", ignoreCase = true)
+                }
                 showToast(
-                    if (wasAiReconstructed) "Lightstack + AI Reconstructed" else "Lightstack complete",
-                    1500L
+                    saveFailure ?: if (wasAiReconstructed) {
+                        "Lightstack + AI Reconstructed"
+                    } else {
+                        "Lightstack complete"
+                    },
+                    1800L
                 )
             }
         )
@@ -671,6 +732,7 @@ class CameraViewModel : ViewModel(), SensorEventListener {
 
     private fun startVideoRecording() {
         val started = cameraManager?.startVideoRecording(
+            enableShutterSound = _uiState.value.settings.shutterSound,
             onVideoSaved = { uri ->
                 _uiState.update {
                     it.copy(
@@ -705,16 +767,33 @@ class CameraViewModel : ViewModel(), SensorEventListener {
     }
 
     fun onIsoChanged(iso: Int) {
-        _uiState.update {
-            it.copy(proState = it.proState.copy(iso = iso))
+        val state = _uiState.value
+        val range = state.cameraCapabilities.exposureTimeRangeNs
+        val shutterIndex = when {
+            iso == 0 -> 0
+            state.proState.shutterSpeedIndex > 0 -> state.proState.shutterSpeedIndex
+            else -> ProControlState.SHUTTER_SPEEDS.indexOfFirst { speed ->
+                speed != "AUTO" && range?.contains(shutterSpeedNanos(speed)) == true &&
+                    speed == "1/60"
+            }.takeIf { it > 0 } ?: ProControlState.SHUTTER_SPEEDS.indexOfFirst { speed ->
+                speed != "AUTO" && range?.contains(shutterSpeedNanos(speed)) == true
+            }.coerceAtLeast(1)
         }
+        val updatedIso = if (iso == 0 || state.cameraCapabilities.isoRange?.contains(iso) == true) iso else 0
+        _uiState.update { it.copy(proState = it.proState.copy(iso = updatedIso, shutterSpeedIndex = shutterIndex)) }
         cameraManager?.applyProSettings(_uiState.value.proState)
     }
 
     fun onShutterSpeedChanged(index: Int) {
-        _uiState.update {
-            it.copy(proState = it.proState.copy(shutterSpeedIndex = index))
+        val state = _uiState.value
+        val iso = when {
+            index == 0 -> 0
+            state.proState.iso > 0 -> state.proState.iso
+            else -> state.cameraCapabilities.isoRange?.let { range ->
+                if (100 in range) 100 else range.first
+            } ?: 0
         }
+        _uiState.update { it.copy(proState = it.proState.copy(iso = iso, shutterSpeedIndex = index)) }
         cameraManager?.applyProSettings(_uiState.value.proState)
     }
 
@@ -762,5 +841,17 @@ class CameraViewModel : ViewModel(), SensorEventListener {
     override fun onCleared() {
         super.onCleared()
         sensorManager?.unregisterListener(this)
+    }
+
+    private fun shutterSpeedNanos(speed: String): Long {
+        return try {
+            when {
+                speed.startsWith("1/") -> 1_000_000_000L / speed.substring(2).toLong()
+                speed.endsWith("s") -> speed.dropLast(1).toDouble().let { (it * 1_000_000_000L).toLong() }
+                else -> 0L
+            }
+        } catch (_: NumberFormatException) {
+            0L
+        }
     }
 }
