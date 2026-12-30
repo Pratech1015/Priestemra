@@ -55,7 +55,7 @@ class ImageIntelligencePlannerTest {
             enableAiSetting = true,
             isThermalThrottled = false
         )
-        assertEquals(8, nightUltra.burstFrameCount)
+        assertEquals(4, nightUltra.burstFrameCount)
         assertTrue(nightUltra.shouldShowHoldStillRing)
 
         val nightEssential = ImageIntelligencePlanner.planForShot(
@@ -81,6 +81,38 @@ class ImageIntelligencePlannerTest {
         )
         assertEquals(1, throttled.burstFrameCount)
         assertFalse(throttled.runAiReconstruction)
+    }
+
+    @Test
+    fun burstPlanNeverExceedsLightstackRingCapacity() {
+        val tiers = listOf(DeviceTier.ESSENTIAL, DeviceTier.PLUS, DeviceTier.ULTRA)
+        for (tier in tiers) {
+            val plan = ImageIntelligencePlanner.planForShot(
+                profile = makeProfile(tier),
+                mode = CameraMode.NIGHT,
+                activeMoreMode = null,
+                zoomRatio = 1.0f,
+                sceneLumaNormalized = 0.05f,
+                enableAiSetting = true,
+                isThermalThrottled = false
+            )
+            assertTrue("Burst exceeded four-frame Lightstack capacity for $tier", plan.burstFrameCount <= 4)
+            assertTrue(plan.burstFrameCount >= 1)
+        }
+    }
+
+    @Test
+    fun aiSettingBehaviorRemainsUnchangedForNonThermalPhoto() {
+        val plan = ImageIntelligencePlanner.planForShot(
+            profile = makeProfile(DeviceTier.PLUS),
+            mode = CameraMode.PHOTO,
+            activeMoreMode = null,
+            zoomRatio = 1.0f,
+            sceneLumaNormalized = 0.6f,
+            enableAiSetting = true,
+            isThermalThrottled = false
+        )
+        assertTrue(plan.runAiReconstruction)
     }
 
     @Test

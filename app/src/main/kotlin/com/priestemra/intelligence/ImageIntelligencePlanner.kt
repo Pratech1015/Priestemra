@@ -67,11 +67,12 @@ object ImageIntelligencePlanner {
         val isDarkScene = mode == CameraMode.NIGHT || sceneLumaNormalized < 0.28f
         val isZoomedCrop = zoomRatio >= 1.85f
 
-        // Dynamic burst frame selection (never blindly default to 8 frames!)
+        // Lightstack retains at most four frames total (the captured reference plus up to
+        // three rolling-buffer frames). Keep the planner within that hard pipeline limit.
         val burstFrames = when {
             isThermalThrottled -> if (isDarkScene) 2 else 1
             mode == CameraMode.NIGHT -> when (profile.tier) {
-                DeviceTier.ULTRA -> if (sceneLumaNormalized < 0.14f) 8 else 6
+                DeviceTier.ULTRA -> 4
                 DeviceTier.PLUS -> 4
                 DeviceTier.ESSENTIAL -> 3
             }
