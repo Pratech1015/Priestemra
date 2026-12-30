@@ -20,8 +20,8 @@ android {
     applicationId = "com.priestemra.app"
     minSdk = 31
     targetSdk = 36
-    versionCode = 7
-    versionName = "2.5.0"
+    versionCode = 8
+    versionName = "2.6.0"
   }
 
   signingConfigs {

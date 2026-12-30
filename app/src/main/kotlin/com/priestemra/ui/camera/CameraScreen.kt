@@ -116,7 +116,9 @@ fun CameraScreen(
             viewModel.cameraManager = it
             it.onError = { message ->
                 viewModel.showToast(message, 2600L)
-                viewModel.resetRecordingState()
+                if (message.contains("video", ignoreCase = true)) {
+                    viewModel.resetRecordingState()
+                }
             }
         }
     }
