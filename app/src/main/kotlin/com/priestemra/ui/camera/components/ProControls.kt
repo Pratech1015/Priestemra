@@ -26,11 +26,13 @@ import androidx.compose.ui.unit.sp
 import com.priestemra.camera.MeteringMode
 import com.priestemra.camera.ProControl
 import com.priestemra.camera.ProControlState
+import com.priestemra.camera.CameraControlCapabilities
 import com.priestemra.ui.theme.*
 
 @Composable
 fun ProControls(
     state: ProControlState,
+    capabilities: CameraControlCapabilities,
     onControlSelected: (ProControl?) -> Unit,
     onIsoChanged: (Int) -> Unit,
     onShutterSpeedChanged: (Int) -> Unit,
@@ -114,7 +116,15 @@ fun ProControls(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ProControl.values().forEach { control ->
+            ProControl.values().filter { control ->
+                when (control) {
+                    ProControl.ISO -> capabilities.supportsManualIso
+                    ProControl.SPEED -> capabilities.supportsManualShutter
+                    ProControl.EV -> capabilities.supportsExposureCompensation
+                    ProControl.FOCUS -> capabilities.supportsManualFocus
+                    ProControl.WB, ProControl.METERING -> false
+                }
+            }.forEach { control ->
                 val isSelected = state.selectedControl == control
                 val valueLabel = when (control) {
                     ProControl.ISO -> if (state.iso == 0) "AUTO" else "${state.iso}"

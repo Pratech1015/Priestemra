@@ -416,6 +416,44 @@ class CameraManager(private val context: Context) {
 
     fun getZoomState() = camera?.cameraInfo?.zoomState
 
+    @androidx.annotation.OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
+    fun getCameraControlCapabilities(): CameraControlCapabilities {
+        val cam = camera ?: return CameraControlCapabilities()
+        val cameraInfo = cam.cameraInfo
+        val exposureState = cameraInfo.exposureState
+        val physicalId = try {
+            val extInfo = androidx.camera.camera2.interop.Camera2CameraInfo.from(cameraInfo)
+            extInfo.cameraId
+        } catch (_: Throwable) {
+            null
+        } ?: return CameraControlCapabilities(
+            supportsExposureCompensation = exposureState.isExposureCompensationSupported
+        )
+
+        return try {
+            val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as AndroidCameraManager
+            val characteristics = cameraManager.getCameraCharacteristics(physicalId)
+            val capabilities = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                ?: IntArray(0)
+            val sensitivityRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            val exposureTimeRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            val minFocusDistance = characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+
+            CameraControlCapabilities(
+                supportsManualIso = sensitivityRange != null,
+                supportsManualShutter = exposureTimeRange != null,
+                supportsExposureCompensation = exposureState.isExposureCompensationSupported,
+                supportsManualFocus = (minFocusDistance ?: 0f) > 0f,
+                supportsRawCapture = capabilities.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW),
+                supportsFlash = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            )
+        } catch (_: Throwable) {
+            CameraControlCapabilities(
+                supportsExposureCompensation = exposureState.isExposureCompensationSupported
+            )
+        }
+    }
+
     fun focusOnPoint(x: Float, y: Float, previewWidth: Float, previewHeight: Float) {
         val cam = camera ?: return
         val factory = SurfaceOrientedMeteringPointFactory(previewWidth, previewHeight)
@@ -976,8 +1014,12 @@ class CameraManager(private val context: Context) {
         }
     }
 
-    fun startVideoRecording(onVideoSaved: (Uri) -> Unit, onDurationUpdate: (Int) -> Unit) {
-        val video = videoCapture ?: return
+    fun startVideoRecording(onVideoSaved: (Uri) -> Unit, onDurationUpdate: (Int) -> Unit): Boolean {
+        val video = videoCapture
+        if (video == null) {
+            onError?.invoke("Video recording is not available for the active camera")
+            return false
+        }
         val name = SimpleDateFormat(FILENAME_FORMAT, Locale.US).format(System.currentTimeMillis())
         val contentValues = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "Priestemra_VID_$name.mp4")
@@ -1013,6 +1055,7 @@ class CameraManager(private val context: Context) {
                     }
                 }
             }
+        return true
     }
 
     fun pauseVideoRecording() {
@@ -1032,42 +1075,41 @@ class CameraManager(private val context: Context) {
     fun applyProSettings(state: ProControlState) {
         val control = camera?.cameraControl ?: return
         val camera2Control = Camera2CameraControl.from(control)
+        val capabilities = getCameraControlCapabilities()
 
         val optionsBuilder = CaptureRequestOptions.Builder()
 
-        // ISO
-        if (state.iso > 0) {
-            optionsBuilder.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, state.iso)
-        }
+        val manualIso = state.iso > 0 && capabilities.supportsManualIso
+        val manualShutter = state.shutterSpeedIndex > 0 && capabilities.supportsManualShutter
 
-        // Exposure time / Shutter speed
-        if (state.shutterSpeedIndex > 0) {
-            val speedLabel = ProControlState.SHUTTER_SPEEDS.getOrNull(state.shutterSpeedIndex)
-            val exposureNs = parseShutterSpeedToNanoseconds(speedLabel)
-            if (exposureNs > 0) {
-                optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                optionsBuilder.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs)
-            }
+        if (manualIso) {
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, state.iso)
+        } else if (manualShutter) {
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
         } else {
             optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
         }
 
-        // EV Compensation
-        control.setExposureCompensationIndex(state.exposureCompensation)
-
-        // Manual Focus
-        if (state.manualFocusDistance >= 0f) {
-            optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-            optionsBuilder.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, state.manualFocusDistance)
-        } else {
-            optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        if (manualShutter) {
+            val speedLabel = ProControlState.SHUTTER_SPEEDS.getOrNull(state.shutterSpeedIndex)
+            val exposureNs = parseShutterSpeedToNanoseconds(speedLabel)
+            if (exposureNs > 0) {
+                optionsBuilder.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs)
+            }
         }
 
-        // White Balance
-        if (state.whiteBalanceKelvin > 0) {
-            optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
-        } else {
-            optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+        // EV Compensation
+        if (capabilities.supportsExposureCompensation) {
+            control.setExposureCompensationIndex(state.exposureCompensation)
+        }
+
+        // Manual Focus
+        if (state.manualFocusDistance >= 0f && capabilities.supportsManualFocus) {
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, state.manualFocusDistance)
+        } else if (capabilities.supportsManualFocus) {
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
 
         camera2Control.setCaptureRequestOptions(optionsBuilder.build())

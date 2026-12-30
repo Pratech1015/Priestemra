@@ -38,11 +38,7 @@ android {
   buildTypes {
     release {
       isMinifyEnabled = false
-      signingConfig = if (keystorePropsFile.exists()) {
-        signingConfigs.getByName("release")
-      } else {
-        signingConfigs.getByName("debug")
-      }
+      signingConfig = signingConfigs.findByName("release")
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }
@@ -70,6 +66,16 @@ android {
 
 kotlin {
   jvmToolchain(17)
+}
+
+tasks.matching { it.name.startsWith("assembleRelease") || it.name.startsWith("bundleRelease") }.configureEach {
+  doFirst {
+    if (!keystorePropsFile.exists()) {
+      throw GradleException(
+        "Release builds require keystore.properties with storeFile, storePassword, keyAlias, and keyPassword."
+      )
+    }
+  }
 }
 
 dependencies {

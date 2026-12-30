@@ -18,6 +18,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -39,6 +40,7 @@ fun SettingsScreen(
     deviceProfile: DeviceCapabilityProfile? = null,
     availableBackCameras: List<BackCameraOption> = emptyList(),
     selectedBackCameraId: String? = null,
+    supportsRawCapture: Boolean = false,
     onBackCameraSelected: (String) -> Unit = {},
     isCheckingUpdate: Boolean = false,
     onCheckForUpdates: () -> Unit = {},
@@ -124,9 +126,10 @@ fun SettingsScreen(
 
                 OneUiToggleRow(
                     title = "Auto HDR",
-                    subtitle = "Capture more detail in bright and dark areas via exposure fusion",
-                    checked = settings.autoHdr,
-                    onCheckedChange = { onSettingsChanged(settings.copy(autoHdr = it)) }
+                    subtitle = "Unavailable — multi-frame HDR is not exposed by this camera session",
+                    checked = false,
+                    enabled = false,
+                    onCheckedChange = {}
                 )
 
                 OneUiDividerLine()
@@ -212,18 +215,20 @@ fun SettingsScreen(
 
                 OneUiToggleRow(
                     title = "High efficiency pictures",
-                    subtitle = "Save space by capturing photos in HEIF format",
-                    checked = settings.highEfficiencyPictures,
-                    onCheckedChange = { onSettingsChanged(settings.copy(highEfficiencyPictures = it)) }
+                    subtitle = "Unavailable — HEIF capture is not supported by the active capture session",
+                    checked = false,
+                    enabled = false,
+                    onCheckedChange = {}
                 )
 
                 OneUiDividerLine()
 
                 OneUiToggleRow(
                     title = "RAW (DNG) copies",
-                    subtitle = "Save uncompressed 16-bit DNG files alongside JPEG in Pro mode",
-                    checked = settings.enableRawDngCopies,
-                    onCheckedChange = { onSettingsChanged(settings.copy(enableRawDngCopies = it)) }
+                    subtitle = "Unavailable — DNG capture is not implemented in the active capture session",
+                    checked = false,
+                    enabled = false,
+                    onCheckedChange = {}
                 )
             }
 
@@ -392,15 +397,17 @@ private fun OneUiToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.55f)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = { onCheckedChange(!checked) }
+                onClick = { if (enabled) onCheckedChange(!checked) }
             )
             .padding(horizontal = 20.dp, vertical = 16.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -430,6 +437,7 @@ private fun OneUiToggleRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            enabled = enabled,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = SamsungBlack,
                 checkedTrackColor = OneUiAccent,

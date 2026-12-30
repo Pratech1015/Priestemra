@@ -114,6 +114,10 @@ fun CameraScreen(
     val cameraManager = remember {
         CameraManager(context).also {
             viewModel.cameraManager = it
+            it.onError = { message ->
+                viewModel.showToast(message, 2600L)
+                viewModel.resetRecordingState()
+            }
         }
     }
 
@@ -142,6 +146,7 @@ fun CameraScreen(
                 flashMode = uiState.flashMode,
                 zoomRatio = uiState.zoomRatio
             )
+            viewModel.refreshCameraCapabilities()
         }
     }
 
@@ -681,6 +686,7 @@ fun CameraScreen(
                     CameraMode.PRO -> {
                         ProControls(
                             state = uiState.proState,
+                            capabilities = uiState.cameraCapabilities,
                             onControlSelected = { viewModel.onProControlSelected(it) },
                             onIsoChanged = { viewModel.onIsoChanged(it) },
                             onShutterSpeedChanged = { viewModel.onShutterSpeedChanged(it) },
@@ -817,6 +823,7 @@ fun CameraScreen(
                     deviceProfile = uiState.deviceProfile,
                     availableBackCameras = uiState.availableBackCameras,
                     selectedBackCameraId = uiState.selectedBackCameraId,
+                    supportsRawCapture = uiState.cameraCapabilities.supportsRawCapture,
                     onBackCameraSelected = { viewModel.onBackCameraSelected(it) },
                     isCheckingUpdate = uiState.isCheckingUpdate,
                     onCheckForUpdates = { viewModel.checkForUpdates(context, userInitiated = true) },

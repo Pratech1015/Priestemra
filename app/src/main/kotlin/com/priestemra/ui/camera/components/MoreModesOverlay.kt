@@ -44,12 +44,7 @@ fun MoreModesOverlay(
 ) {
     val items = remember {
         listOf(
-            MoreModeItem(MoreMode.FOOD, Icons.Outlined.Restaurant),
-            MoreModeItem(MoreMode.PRO_VIDEO, Icons.Outlined.Videocam),
-            MoreModeItem(MoreMode.PANORAMA, Icons.Outlined.PanoramaHorizontal),
-            MoreModeItem(MoreMode.SLOW_MO, Icons.Outlined.SlowMotionVideo),
-            MoreModeItem(MoreMode.HYPERLAPSE, Icons.Outlined.Timelapse),
-            MoreModeItem(MoreMode.SINGLE_TAKE, Icons.Outlined.AutoAwesome)
+            MoreModeItem(MoreMode.FOOD, Icons.Outlined.Restaurant)
         )
     }
 

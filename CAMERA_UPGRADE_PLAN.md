@@ -20,7 +20,7 @@ This document is the implementation checklist for making Priestemra a genuinely 
 ## Camera controls
 
 - [ ] Query actual per-camera capabilities before showing RAW, frame-rate, manual focus, shutter, ISO, and white-balance controls.
-- [ ] Add a clear unsupported-control state rather than silently pretending a setting applied.
+- [x] Add a clear unsupported-control state rather than silently pretending a setting applied.
 - [ ] Add exposure bracketing, focus peaking, zebra clipping warnings, and a live histogram.
 - [ ] Add lens switching with verified physical/logical camera routing and seamless zoom transitions.
 - [ ] Add configurable shutter timer, burst, and volume-key actions.
@@ -50,7 +50,7 @@ This document is the implementation checklist for making Priestemra a genuinely 
 - [ ] Add end-to-end tests for capture, MediaStore writes, EXIF, and background enhancement.
 - [ ] Keep all scene analysis and enhancement on-device; no image upload or cloud inference.
 - [ ] Bundle only licensed model weights and document their provenance, input/output shape, and memory cost.
-- [ ] Require production signing credentials for release builds; never publish a debug-signed release.
+- [x] Require production signing credentials for release builds; never publish a debug-signed release.
 - [ ] Add crash-safe processing and structured diagnostics with private image data excluded from logs.
 
 ## Non-negotiable compatibility rules

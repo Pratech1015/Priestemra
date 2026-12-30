@@ -98,6 +98,13 @@ class CameraViewModel : ViewModel(), SensorEventListener {
                 )
             }
         }
+        refreshCameraCapabilities()
+    }
+
+    fun refreshCameraCapabilities() {
+        _uiState.update {
+            it.copy(cameraCapabilities = cameraManager?.getCameraControlCapabilities() ?: CameraControlCapabilities())
+        }
     }
 
     fun onBackCameraSelected(cameraId: String) {
@@ -117,6 +124,7 @@ class CameraViewModel : ViewModel(), SensorEventListener {
         if (option?.parentLogicalId != null) {
             cameraManager?.setZoomRatio(newZoom)
         }
+        refreshCameraCapabilities()
         settingsRepository?.saveSelectedBackCameraId(cameraId)
         val label = option?.label ?: "Camera $cameraId"
         showToast("Back lens: $label", 1400L)
@@ -177,6 +185,7 @@ class CameraViewModel : ViewModel(), SensorEventListener {
         if (newMode == CameraMode.PRO) {
             cameraManager?.applyProSettings(_uiState.value.proState)
         }
+        refreshCameraCapabilities()
     }
 
     fun onFlashToggle() {
@@ -237,6 +246,10 @@ class CameraViewModel : ViewModel(), SensorEventListener {
     fun onSwitchCamera() {
         val nextIsFront = !_uiState.value.isFrontCamera
         _uiState.update { it.copy(isFrontCamera = nextIsFront) }
+        viewModelScope.launch {
+            delay(350)
+            refreshCameraCapabilities()
+        }
     }
 
     fun showToast(message: String, durationMs: Long = 1800L) {
@@ -245,6 +258,16 @@ class CameraViewModel : ViewModel(), SensorEventListener {
         toastDismissJob = viewModelScope.launch {
             delay(durationMs)
             _uiState.update { it.copy(statusToast = null) }
+        }
+    }
+
+    fun resetRecordingState() {
+        _uiState.update {
+            it.copy(
+                isRecordingVideo = false,
+                isVideoPaused = false,
+                recordingDurationSeconds = 0
+            )
         }
     }
 
@@ -435,14 +458,8 @@ class CameraViewModel : ViewModel(), SensorEventListener {
             MoreMode.FOOD -> {
                 _uiState.update { it.copy(activeMoreMode = MoreMode.FOOD, mode = CameraMode.PHOTO) }
             }
-            MoreMode.PRO_VIDEO -> {
-                _uiState.update { it.copy(activeMoreMode = MoreMode.PRO_VIDEO, mode = CameraMode.VIDEO) }
-            }
-            MoreMode.SLOW_MO, MoreMode.HYPERLAPSE -> {
-                _uiState.update { it.copy(activeMoreMode = moreMode, mode = CameraMode.VIDEO) }
-            }
             else -> {
-                _uiState.update { it.copy(activeMoreMode = moreMode, mode = CameraMode.PHOTO) }
+                showToast("$moreMode.title is not available on this camera", 2200L)
             }
         }
     }
@@ -493,8 +510,13 @@ class CameraViewModel : ViewModel(), SensorEventListener {
     }
 
     fun onSettingsChanged(settings: CameraSettings) {
-        _uiState.update { it.copy(settings = settings) }
-        settingsRepository?.saveSettings(settings)
+        val sanitized = settings.copy(
+            enableRawDngCopies = false,
+            autoHdr = false,
+            highEfficiencyPictures = false
+        )
+        _uiState.update { it.copy(settings = sanitized) }
+        settingsRepository?.saveSettings(sanitized)
     }
 
     fun onShutterPressed() {
@@ -648,8 +670,7 @@ class CameraViewModel : ViewModel(), SensorEventListener {
     }
 
     private fun startVideoRecording() {
-        _uiState.update { it.copy(isRecordingVideo = true, recordingDurationSeconds = 0) }
-        cameraManager?.startVideoRecording(
+        val started = cameraManager?.startVideoRecording(
             onVideoSaved = { uri ->
                 _uiState.update {
                     it.copy(
@@ -662,7 +683,13 @@ class CameraViewModel : ViewModel(), SensorEventListener {
             onDurationUpdate = { seconds ->
                 _uiState.update { it.copy(recordingDurationSeconds = seconds) }
             }
-        )
+        ) ?: false
+        _uiState.update {
+            it.copy(
+                isRecordingVideo = started,
+                recordingDurationSeconds = if (started) 0 else it.recordingDurationSeconds
+            )
+        }
     }
 
     private fun stopVideoRecording() {
