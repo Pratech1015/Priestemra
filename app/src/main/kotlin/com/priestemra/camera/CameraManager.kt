@@ -853,9 +853,10 @@ class CameraManager(private val context: Context) {
 
             // Apply the assessment only when it identifies a genuinely low-light scene.
             // This pass is conservative, edge-aware, and leaves the source untouched.
-            preprocessingAssessment?.let { assessment ->
+            val adaptiveAssessment = preprocessingAssessment
+            if (adaptiveAssessment != null) {
                 try {
-                    val enhanced = OfflinePreprocessingIntelligence.applyAdaptiveEnhancement(bitmap, assessment)
+                    val enhanced = OfflinePreprocessingIntelligence.applyAdaptiveEnhancement(bitmap, adaptiveAssessment)
                     if (enhanced !== bitmap) {
                         bitmap.recycle()
                         bitmap = enhanced
