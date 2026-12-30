@@ -10,7 +10,6 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager as AndroidCameraManager
 import android.hardware.camera2.CaptureRequest
 import android.media.MediaActionSound
-import android.media.HeifWriter
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.net.Uri
@@ -28,6 +27,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.*
 import androidx.camera.video.VideoCapture
 import androidx.core.content.ContextCompat
+import androidx.heifwriter.HeifWriter
 import androidx.lifecycle.LifecycleOwner
 import com.priestemra.intelligence.CapturePlan
 import com.priestemra.intelligence.DeviceCapabilityProfile
@@ -476,7 +476,7 @@ class CameraManager(private val context: Context) {
         } ?: return CameraControlCapabilities(
             supportsExposureCompensation = exposureState.isExposureCompensationSupported &&
                 evRange.lower < evRange.upper,
-            exposureCompensationRange = evRange,
+            exposureCompensationRange = evRange.lower..evRange.upper,
             exposureCompensationStep = evStep
         )
 
@@ -519,14 +519,14 @@ class CameraManager(private val context: Context) {
                 isoRange = sensitivityRange?.let { it.lower..it.upper },
                 exposureTimeRangeNs = exposureTimeRange?.let { it.lower..it.upper },
                 maxFocusDiopters = minFocusDistance ?: 0f,
-                exposureCompensationRange = evRange,
+                exposureCompensationRange = evRange.lower..evRange.upper,
                 exposureCompensationStep = evStep
             )
         } catch (_: Throwable) {
             CameraControlCapabilities(
                 supportsExposureCompensation = exposureState.isExposureCompensationSupported &&
                     evRange.lower < evRange.upper,
-                exposureCompensationRange = evRange,
+                exposureCompensationRange = evRange.lower..evRange.upper,
                 exposureCompensationStep = evStep
             )
         }
