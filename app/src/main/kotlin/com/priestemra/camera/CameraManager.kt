@@ -1,5 +1,7 @@
 package com.priestemra.camera
 
+import com.priestemra.processing.BurstFusion
+
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
@@ -319,13 +321,9 @@ class CameraManager(private val context: Context) {
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .build()
             .also { analysis ->
-                var lastRingTimeMs = 0L
                 analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                     try {
-                        val now = System.currentTimeMillis()
-                        val storeRing = (now - lastRingTimeMs) >= 180L
-                        if (storeRing) lastRingTimeMs = now
-                        LightstackEngine.ingestAnalysisFrame(imageProxy, storeInRingBuffer = storeRing)
+                        LightstackEngine.ingestAnalysisFrame(imageProxy, storeInRingBuffer = false)
                     } finally {
                         imageProxy.close()
                     }
@@ -508,13 +506,6 @@ class CameraManager(private val context: Context) {
             enableAiSetting = enableAiUpscaler,
             isThermalThrottled = DeviceCapabilityProbe.getCurrentThermalThrottled(context)
         )
-        // Snapshot sharp recent ring-buffer frames right at shutter press for zero-wait Lightstack merge
-        val ringSnapshots = if (plan.runLightstackMerge && plan.burstFrameCount > 1) {
-            LightstackEngine.snapshotRecentFrames(plan.burstFrameCount - 1)
-        } else {
-            emptyList()
-        }
-
         // Capture to a unique temporary cache file
         val timestamp = System.currentTimeMillis()
         val rawTempFile = File(context.cacheDir, "priestemra_raw_${timestamp}_${UUID.randomUUID()}.jpg")
@@ -567,7 +558,11 @@ class CameraManager(private val context: Context) {
                         }
 
                         // Enqueue heavy Lightstack merge & Real-ESRGAN AI processing asynchronously
-                        aiProcessingExecutor.execute {
+                        val extraFrames = if (needsLightstack && capture.flashMode == ImageCapture.FLASH_MODE_OFF) {
+                            plan.burstFrameCount - 1
+                        } else 0
+                        captureBurst(capture, extraFrames, emptyList()) { burst ->
+                          aiProcessingExecutor.execute {
                             processAndReplaceInPlace(
                                 targetUri = initialUri,
                                 rawFile = rawTempFile,
@@ -575,7 +570,7 @@ class CameraManager(private val context: Context) {
                                 aspectRatio = aspectRatio,
                                 mode = mode,
                                 plan = plan,
-                                secondaryRingFrames = ringSnapshots,
+                                burstFiles = burst,
                                 filter = filter,
                                 filterIntensity = filterIntensity,
                                 portraitBlurLevel = portraitBlurLevel,
@@ -584,6 +579,7 @@ class CameraManager(private val context: Context) {
                                 enableWatermark = enableWatermark,
                                 onEnhancementComplete = onEnhancementComplete
                             )
+                          }
                         }
                     } catch (t: Throwable) {
                         rawTempFile.delete()
@@ -603,6 +599,27 @@ class CameraManager(private val context: Context) {
                 }
             }
         )
+    }
+
+    /** Takes extra full-res stills one after another; keeps whatever succeeded. */
+    private fun captureBurst(capture: ImageCapture, remaining: Int, done: List<File>, onDone: (List<File>) -> Unit) {
+        if (remaining <= 0) return onDone(done)
+        val file = File(context.cacheDir, "priestemra_burst_${UUID.randomUUID()}.jpg")
+        ContextCompat.getMainExecutor(context).execute {
+            capture.takePicture(
+                ImageCapture.OutputFileOptions.Builder(file).build(),
+                captureExecutor,
+                object : ImageCapture.OnImageSavedCallback {
+                    override fun onImageSaved(results: ImageCapture.OutputFileResults) =
+                        captureBurst(capture, remaining - 1, done + file, onDone)
+
+                    override fun onError(exception: ImageCaptureException) {
+                        file.delete()
+                        onDone(done)
+                    }
+                }
+            )
+        }
     }
 
     private fun readExifRotationDegrees(file: File): Int {
@@ -770,7 +787,7 @@ class CameraManager(private val context: Context) {
         aspectRatio: AspectRatioMode,
         mode: CameraMode,
         plan: CapturePlan,
-        secondaryRingFrames: List<com.priestemra.lightstack.BufferedFrame>,
+        burstFiles: List<File>,
         filter: FilterPreset,
         filterIntensity: Float,
         portraitBlurLevel: Int,
@@ -805,31 +822,38 @@ class CameraManager(private val context: Context) {
             var wasAiReconstructed = false
             var pipelineDetail = plan.planSummary
 
-            // 1. Lightstack Motion-Aware Multi-Frame Merge (with ZSL ring buffer frames if available)
-            if (plan.runLightstackMerge) {
+            // 1. Full-resolution burst fusion, then tone and detail finishing (skipped in PRO mode)
+            if (mode != CameraMode.PRO) {
+                var frames: List<Bitmap> = emptyList()
                 try {
-                    val decodedSecondaries = secondaryRingFrames.mapNotNull { frame ->
-                        try {
-                            val raw = BitmapFactory.decodeByteArray(frame.jpegBytes, 0, frame.jpegBytes.size)
-                            raw?.let { cropToAspectRatio(it, aspectRatio) }
-                        } catch (_: Throwable) {
-                            null
+                    val night = mode == CameraMode.NIGHT
+                    frames = burstFiles.mapNotNull { file ->
+                        decodeSafeBitmap(file)?.let { raw ->
+                            val oriented = if (rotationDegrees != 0) {
+                                val m = android.graphics.Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+                                val turned = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+                                if (turned !== raw) raw.recycle()
+                                turned
+                            } else {
+                                raw
+                            }
+                            cropToAspectRatio(oriented, aspectRatio)
                         }
                     }
-                    val mergeResult = LightstackEngine.mergeWithReference(
-                        reference = bitmap,
-                        secondaryFrames = decodedSecondaries,
-                        isNightScene = mode == CameraMode.NIGHT
-                    )
-                    decodedSecondaries.forEach { if (!it.isRecycled) it.recycle() }
-                    if (mergeResult.bitmap !== bitmap) {
-                        bitmap.recycle()
-                        bitmap = mergeResult.bitmap
-                    }
-                    pipelineDetail = "Lightstack ${mergeResult.mergedFrameCount}f · ${plan.deviceTier.label}"
+                    val (fused, used) = BurstFusion.fuse(bitmap, frames, night)
+                    val finished = BurstFusion.finish(fused, night)
+                    fused.recycle()
+                    bitmap.recycle()
+                    bitmap = finished
+                    pipelineDetail = "Burst ${used}f · ${plan.deviceTier.label}"
                 } catch (t: Throwable) {
-                    Log.e(TAG, "Lightstack merge fallback: ${t.message}", t)
+                    Log.e(TAG, "Burst fusion skipped: ${t.message}", t)
+                } finally {
+                    frames.forEach { if (!it.isRecycled) it.recycle() }
+                    burstFiles.forEach { it.delete() }
                 }
+            } else {
+                burstFiles.forEach { it.delete() }
             }
 
             // 2. Mode-specific computational processing (safe against OOM on large phone sensors)
