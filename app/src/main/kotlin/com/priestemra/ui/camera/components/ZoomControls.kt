@@ -1,5 +1,8 @@
 package com.priestemra.ui.camera.components
 
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import com.priestemra.ui.theme.SamsungBlack
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -68,17 +71,20 @@ fun ZoomControls(
                 availableZoomLevels.forEach { level ->
                     val isSelected = kotlin.math.abs(currentZoom - level) < 0.15f
                     val textColor by animateColorAsState(
-                        targetValue = if (isSelected) SamsungYellow else SamsungWhite,
+                        targetValue = if (isSelected) SamsungBlack else SamsungWhite,
                         label = "zoomTextColor"
                     )
                     val bgColor by animateColorAsState(
-                        targetValue = if (isSelected) Color(0x33FFD500) else Color.Transparent,
+                        targetValue = if (isSelected) SamsungWhite else Color.Transparent,
                         label = "zoomBgColor"
                     )
 
+                    val diameter by animateDpAsState(
+                        if (isSelected) 40.dp else 32.dp, spring(dampingRatio = 0.6f), label = "zoomSize"
+                    )
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(diameter)
                             .clip(CircleShape)
                             .background(bgColor)
                             .clickable(
@@ -94,7 +100,7 @@ fun ZoomControls(
                             "$level"
                         }
                         Text(
-                            text = if (level < 1.0f) ".5" else label,
+                            text = (if (level < 1.0f) ".5" else label) + if (isSelected) "×" else "",
                             color = textColor,
                             fontSize = 13.sp,
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium

@@ -48,7 +48,7 @@ fun HistogramView(
             path.close()
 
             // Fill area
-            drawPath(path, color = Color(0x66FFD500))
+            drawPath(path, color = Color(0x66FFB454))
 
             // Outline
             drawPath(path, color = SamsungYellow, style = Stroke(width = 1.5.dp.toPx()))

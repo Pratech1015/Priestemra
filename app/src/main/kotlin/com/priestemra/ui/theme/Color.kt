@@ -21,9 +21,9 @@ import androidx.compose.ui.graphics.Color
 // Samsung One UI Camera Colors
 val SamsungBlack = Color(0xFF000000)
 val SamsungOverlay = Color(0x99000000) // ~60% black
-val SamsungCard = Color(0xCC000000)    // ~80% black
-val SamsungYellow = Color(0xFFFFD500)  // Active mode text, selected zoom pill, manual control accents
-val SamsungAmber = Color(0xFFFFC107)   // Focus box tint
+val SamsungCard = Color(0xE6151517)    // ~80% black
+val SamsungYellow = Color(0xFFFFB454)  // Active mode text, selected zoom pill, manual control accents
+val SamsungAmber = Color(0xFFFFCB85)   // Focus box tint
 val SamsungWhite = Color(0xFFFFFFFF)
 val SamsungWhite85 = Color(0xD9FFFFFF)
 val SamsungWhite60 = Color(0x99FFFFFF)

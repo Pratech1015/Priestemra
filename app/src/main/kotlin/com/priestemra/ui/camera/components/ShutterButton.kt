@@ -1,5 +1,17 @@
 package com.priestemra.ui.camera.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -34,29 +46,35 @@ fun ShutterButton(
 ) {
     var isPressed by remember { mutableStateOf(false) }
     var isBursting by remember { mutableStateOf(false) }
+    val haptics = LocalHapticFeedback.current
+    // The gesture block outlives recompositions, so read the latest values through these
+    val click by rememberUpdatedState(onShutterClick)
+    val burstStart by rememberUpdatedState(onBurstStart)
+    val burstStop by rememberUpdatedState(onBurstStop)
+    val canBurst by rememberUpdatedState(mode != CameraMode.VIDEO && !isRecording)
 
-    val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.88f else 1.0f,
-        animationSpec = spring(),
-        label = "shutterScale"
-    )
-
-    val innerCornerRadius by animateDpAsState(
-        targetValue = if (isRecording) 8.dp else 34.dp,
-        animationSpec = spring(),
-        label = "innerCornerRadius"
-    )
-
+    val bouncy = spring<Dp>(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow)
     val innerSize by animateDpAsState(
-        targetValue = if (isRecording) 32.dp else 68.dp,
-        animationSpec = spring(),
-        label = "innerSize"
+        when {
+            isRecording -> 30.dp
+            isPressed -> 58.dp
+            else -> 68.dp
+        }, bouncy, label = "shutterSize"
+    )
+    val corner by animateDpAsState(if (isRecording) 7.dp else 34.dp, bouncy, label = "shutterCorner")
+    val fill by animateColorAsState(
+        if (isRecording || mode == CameraMode.VIDEO) SamsungRed else SamsungWhite,
+        tween(220), label = "shutterFill"
     )
 
     Box(
         modifier = modifier
             .size(88.dp)
-            .scale(scale)
+            .semantics {
+                contentDescription = if (isRecording) "Stop recording" else "Shutter"
+                role = Role.Button
+                onClick { click(); true }
+            }
             .pointerInput(Unit) {
                 detectTapGestures(
                     onPress = {
@@ -65,15 +83,17 @@ fun ShutterButton(
                         isPressed = false
                         if (isBursting) {
                             isBursting = false
-                            onBurstStop?.invoke()
+                            burstStop?.invoke()
                         } else if (released) {
-                            onShutterClick()
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            click()
                         }
                     },
                     onLongPress = {
-                        if (mode != CameraMode.VIDEO && !isRecording && onBurstStart != null) {
+                        val start = burstStart
+                        if (canBurst && start != null) {
                             isBursting = true
-                            onBurstStart()
+                            start()
                         }
                     }
                 )
@@ -81,51 +101,14 @@ fun ShutterButton(
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.size(88.dp)) {
-            val center = Offset(size.width / 2f, size.height / 2f)
-
-            // Outer white ring
-            drawCircle(
-                color = SamsungWhite85,
-                radius = 42.dp.toPx(),
-                center = center,
-                style = Stroke(width = 4.5.dp.toPx())
+            drawCircle(color = SamsungWhite, radius = 40.dp.toPx(), style = Stroke(width = 3.dp.toPx()))
+            val side = innerSize.toPx()
+            drawRoundRect(
+                color = fill,
+                topLeft = Offset((this.size.width - side) / 2f, (this.size.height - side) / 2f),
+                size = Size(side, side),
+                cornerRadius = CornerRadius(corner.toPx())
             )
-
-            // Inner element based on mode
-            when {
-                isRecording -> {
-                    // Red Stop Square
-                    val squareSizePx = innerSize.toPx()
-                    val cornerRadiusPx = innerCornerRadius.toPx()
-                    drawRoundRect(
-                        color = SamsungRed,
-                        topLeft = Offset(center.x - squareSizePx / 2f, center.y - squareSizePx / 2f),
-                        size = Size(squareSizePx, squareSizePx),
-                        cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
-                    )
-                }
-                mode == CameraMode.VIDEO -> {
-                    // White circle with center red dot
-                    drawCircle(
-                        color = SamsungWhite,
-                        radius = 33.dp.toPx(),
-                        center = center
-                    )
-                    drawCircle(
-                        color = SamsungRed,
-                        radius = 14.dp.toPx(),
-                        center = center
-                    )
-                }
-                else -> {
-                    // Solid white circle
-                    drawCircle(
-                        color = SamsungWhite,
-                        radius = 33.dp.toPx(),
-                        center = center
-                    )
-                }
-            }
         }
     }
 }

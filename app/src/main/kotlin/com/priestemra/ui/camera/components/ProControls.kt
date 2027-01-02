@@ -149,7 +149,7 @@ fun ProControls(
                 Column(
                     modifier = Modifier
                         .clip(RoundedCornerShape(12.dp))
-                        .background(if (isSelected) Color(0x33FFD500) else Color.Transparent)
+                        .background(if (isSelected) Color(0x33FFB454) else Color.Transparent)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,

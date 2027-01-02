@@ -1,5 +1,10 @@
 package com.priestemra.ui.camera.components
 
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -42,7 +47,14 @@ fun ModeCarousel(
         val index = modes.indexOf(currentMode)
         if (index >= 0) {
             coroutineScope.launch {
-                listState.animateScrollToItem(index)
+                if (listState.layoutInfo.visibleItemsInfo.none { it.index == index }) {
+                    listState.animateScrollToItem(index)
+                }
+                val layout = listState.layoutInfo
+                layout.visibleItemsInfo.firstOrNull { it.index == index }?.let { item ->
+                    val middle = (layout.viewportStartOffset + layout.viewportEndOffset) / 2
+                    listState.animateScrollBy((item.offset + item.size / 2 - middle).toFloat())
+                }
             }
         }
     }
@@ -54,42 +66,35 @@ fun ModeCarousel(
             .height(48.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
-        contentPadding = PaddingValues(horizontal = 120.dp)
+        contentPadding = PaddingValues(horizontal = 160.dp)
     ) {
         items(modes) { mode ->
             val isSelected = mode == currentMode
-            val scale by animateFloatAsState(
-                targetValue = if (isSelected) 1.15f else 1.0f,
-                animationSpec = spring(),
-                label = "modeScale"
-            )
+            val dot by animateDpAsState(if (isSelected) 5.dp else 0.dp, spring(dampingRatio = 0.6f), label = "modeDot")
             val textColor by animateColorAsState(
-                targetValue = if (isSelected) SamsungYellow else SamsungWhite60,
+                targetValue = if (isSelected) SamsungWhite else SamsungWhite60,
                 label = "modeTextColor"
             )
 
-            Box(
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
-                    .scale(scale)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(
-                        if (isSelected) Color(0x33FFD500) else Color.Transparent
-                    )
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                         onClick = { onModeSelected(mode) }
                     )
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center
+                    .padding(horizontal = 13.dp, vertical = 6.dp)
             ) {
                 Text(
-                    text = mode.displayName,
+                    text = mode.displayName.lowercase().replaceFirstChar { it.uppercase() },
                     color = textColor,
-                    fontSize = 13.sp,
-                    letterSpacing = 1.2.sp,
-                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                    fontSize = 15.sp,
+                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
                 )
+                Box(Modifier.padding(top = 3.dp).height(5.dp), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(dot).clip(CircleShape).background(SamsungYellow))
+                }
             }
         }
     }
