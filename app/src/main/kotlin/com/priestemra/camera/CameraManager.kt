@@ -1049,6 +1049,7 @@ class CameraManager(private val context: Context) {
     ) {
         try {
             var bitmap = decodeSafeBitmap(rawFile, maxLongEdge = 2560)
+            var needsFinish = false
             rawFile.delete()
 
             if (bitmap == null) {
@@ -1098,10 +1099,9 @@ class CameraManager(private val context: Context) {
                         }
                     }
                     val (fused, used) = BurstFusion.fuse(bitmap, frames, night)
-                    val finished = BurstFusion.finish(fused, night)
-                    fused.recycle()
                     bitmap.recycle()
-                    bitmap = finished
+                    bitmap = fused
+                    needsFinish = true
                     pipelineDetail = "Burst ${used}f · ${plan.deviceTier.label}"
                 } catch (t: Throwable) {
                     Log.e(TAG, "Burst fusion skipped: ${t.message}", t)
@@ -1139,6 +1139,17 @@ class CameraManager(private val context: Context) {
                 }
             } else {
                 bracketFrames.forEach { it.file.delete() }
+            }
+
+            // Finish once, after HDR, so every exposure is merged from unprocessed pixels
+            if (needsFinish) {
+                try {
+                    val finished = BurstFusion.finish(bitmap, mode == CameraMode.NIGHT)
+                    bitmap.recycle()
+                    bitmap = finished
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Finishing skipped: ${t.message}", t)
+                }
             }
 
             // 2. Mode-specific computational processing (safe against OOM on large phone sensors)

@@ -55,8 +55,10 @@ object BurstFusion {
     fun fuse(ref: Bitmap, frames: List<Bitmap>, night: Boolean): Pair<Bitmap, Int> {
         val w = ref.width
         val h = ref.height
-        val usable = frames.filter { it.width == w && it.height == h }
-            .map { it to align(ref, it) }
+        val same = listOf(ref) + frames.filter { it.width == w && it.height == h }
+        val best = same.maxByOrNull { sharpness(it) } ?: ref
+        val usable = same.filter { it !== best }
+            .map { it to align(best, it) }
             .filter { it.second.third < 24f }
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val limit = if (night) 40 else 24
@@ -64,7 +66,7 @@ object BurstFusion {
         val other = IntArray(w * BAND)
         for (top in 0 until h step BAND) {
             val rows = minOf(BAND, h - top)
-            ref.getPixels(base, 0, w, 0, top, w, rows)
+            best.getPixels(base, 0, w, 0, top, w, rows)
             val n = w * rows
             val r = IntArray(n) { (base[it] shr 16 and 255) * 256 }
             val g = IntArray(n) { (base[it] shr 8 and 255) * 256 }
@@ -97,23 +99,47 @@ object BurstFusion {
         return out to (usable.size + 1)
     }
 
-    /** Local shadow lift, highlight softening and mild luma-only sharpening. */
+    /** Edge energy on the centre of the frame; higher means less blur. */
+    private fun sharpness(b: Bitmap): Long {
+        val side = minOf(512, b.width, b.height)
+        val a = gray(b, (b.width - side) / 2, (b.height - side) / 2, side, side)
+        var sum = 0L
+        for (y in 0 until side - 2) for (x in 0 until side - 2) {
+            val i = y * side + x
+            val dx = a[i + 2] - a[i]
+            val dy = a[i + 2 * side] - a[i]
+            sum += dx * dx + dy * dy
+        }
+        return sum
+    }
+
+    /** Black point, colour-noise cleanup, local contrast, gentle vibrance and sharpening. */
     fun finish(src: Bitmap, night: Boolean): Bitmap {
         val w = src.width
         val h = src.height
-        val mw = maxOf(1, w / 32)
-        val mh = maxOf(1, h / 32)
-        val tiny = Bitmap.createScaledBitmap(src, mw, mh, true)
+        val tiny = Bitmap.createScaledBitmap(src, maxOf(1, w / 32), maxOf(1, h / 32), true)
         val smooth = Bitmap.createScaledBitmap(tiny, w, h, true)
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val lift = if (night) 0.55f else 0.3f
-        val px = IntArray(w * (BAND + 2))
+        val hist = IntArray(256)
+        var samples = 0
+        for (y in 0 until h step 8) for (v in gray(src, 0, y, w, 1)) {
+            hist[v]++
+            samples++
+        }
+        var floor = 0
+        var seen = hist[0]
+        while (floor < 18 && seen <= samples / 100) seen += hist[++floor]
+        val stretch = 255f / (255 - floor)
+        val lift = if (night) 0.25f else 0.1f
+
+        val px = IntArray(w * (BAND + 4))
         val local = IntArray(w * BAND)
         val res = IntArray(w * BAND)
+        val near = IntArray(4)
         for (top in 0 until h step BAND) {
             val rows = minOf(BAND, h - top)
-            val from = maxOf(0, top - 1)
-            val count = minOf(h, top + rows + 1) - from
+            val from = maxOf(0, top - 2)
+            val count = minOf(h, top + rows + 2) - from
             src.getPixels(px, 0, w, 0, from, w, count)
             smooth.getPixels(local, 0, w, 0, top, w, rows)
             for (y in 0 until rows) for (x in 0 until w) {
@@ -121,17 +147,38 @@ object BurstFusion {
                 val i = row * w + x
                 val p = px[i]
                 val l = luma(p)
-                val around = (luma(px[if (x > 0) i - 1 else i]) + luma(px[if (x < w - 1) i + 1 else i]) +
-                    luma(px[if (row > 0) i - w else i]) + luma(px[if (row < count - 1) i + w else i])) / 4
-                val edge = l - around
-                // Threshold keeps flat-area noise from being sharpened
-                val sharp = if (abs(edge) > 3) (edge * 0.5f).coerceIn(-12f, 12f) else 0f
-                val m = luma(local[y * w + x]) / 255f
-                val dark = (1f - m) * (1f - m) * (1f - m)
-                val gain = 1f + lift * dark - 0.08f * m * m * (l / 255f)
-                fun ch(v: Int) = (v * gain + sharp).toInt().coerceIn(0, 255)
-                res[y * w + x] = (255 shl 24) or (ch(p shr 16 and 255) shl 16) or
-                    (ch(p shr 8 and 255) shl 8) or ch(p and 255)
+                near[0] = px[if (x > 1) i - 2 else i]
+                near[1] = px[if (x < w - 2) i + 2 else i]
+                near[2] = px[if (row > 1) i - 2 * w else i]
+                near[3] = px[if (row < count - 2) i + 2 * w else i]
+                // Average colour (not brightness) with similar neighbours
+                var cr = (p shr 16 and 255) - l
+                var cg = (p shr 8 and 255) - l
+                var cb = (p and 255) - l
+                var n = 1
+                var lumaSum = 0
+                for (q in near) {
+                    val ql = luma(q)
+                    lumaSum += ql
+                    if (abs(ql - l) < 20) {
+                        cr += (q shr 16 and 255) - ql
+                        cg += (q shr 8 and 255) - ql
+                        cb += (q and 255) - ql
+                        n++
+                    }
+                }
+                val edge = l - lumaSum / 4
+                val sharp = if (abs(edge) > 3) (edge * 0.6f).coerceIn(-16f, 16f) else 0f
+                val m = luma(local[y * w + x])
+                val clarity = ((l - m) * 0.12f).coerceIn(-10f, 10f)
+                val dark = 1f - m / 255f
+                val gain = 1f + lift * dark * dark * dark
+                val tone = (l - floor) * stretch * gain + sharp + clarity
+                val chroma = maxOf(cr, cg, cb) - minOf(cr, cg, cb)
+                val vibrance = 1f + 0.15f * (1f - (chroma / (n * 255f)).coerceIn(0f, 1f))
+                val scale = vibrance / n
+                fun ch(c: Int) = (tone + c * scale).toInt().coerceIn(0, 255)
+                res[y * w + x] = (255 shl 24) or (ch(cr) shl 16) or (ch(cg) shl 8) or ch(cb)
             }
             out.setPixels(res, 0, w, 0, top, w, rows)
         }
