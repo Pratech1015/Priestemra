@@ -644,6 +644,7 @@ class CameraViewModel : ViewModel(), SensorEventListener {
             enableWatermark = state.settings.enableWatermark,
             enableShutterSound = state.settings.shutterSound,
             keepUnenhancedOriginals = state.settings.keepUnenhancedOriginals,
+            sceneAwareTone = state.settings.sceneAwareTone,
             onInstantSaved = { savedUri, willEnhanceInBackground, originalPath, plan ->
                 _uiState.update { current ->
                     val updatedOrigs = if (originalPath != null) {

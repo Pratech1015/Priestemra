@@ -7,15 +7,15 @@ This document is the implementation checklist for making Priestemra a genuinely 
 - [x] Cap the Lightstack burst planner at the ring-buffer capacity.
 - [x] Add offline, low-cost scene-statistics assessment before the existing reconstruction stage.
 - [x] Apply conservative shadow recovery and edge-aware chroma-noise reduction to detected low-light scenes.
-- [ ] Apply conservative scene-aware exposure and tone adjustments behind a user setting, with an original-image fallback.
-- [ ] Add motion-aware frame selection and alignment before multi-frame fusion.
-- [ ] Reject misaligned or blurred frames instead of ghosting moving subjects.
+- [x] Apply conservative scene-aware exposure and tone adjustments behind a user setting, with an original-image fallback.
+- [x] Add motion-aware frame selection and alignment before multi-frame fusion.
+- [x] Reject misaligned or blurred frames instead of ghosting moving subjects.
 - [ ] Add highlight-preserving HDR fusion and exposure-bracket capability checks.
-- [ ] Improve low-light denoising with temporal burst fusion and stronger texture/skin-aware processing.
+- [x] Improve low-light denoising with temporal burst fusion and stronger texture/skin-aware processing.
 - [ ] Add face/subject-aware portrait segmentation using a bundled, licensed on-device model.
 - [ ] Add real optical-flow or gyro-assisted stabilization where device APIs support it.
-- [ ] Preserve EXIF orientation, timestamps, focal length, exposure, and location consent through processing.
-- [ ] Add before/after comparison and non-destructive original retention.
+- [x] Preserve EXIF orientation, timestamps, focal length, exposure, and location consent through processing.
+- [x] Add before/after comparison and non-destructive original retention.
 
 ## Camera controls
 

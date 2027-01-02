@@ -198,6 +198,15 @@ fun SettingsScreen(
             OneUiSectionTitle("PICTURES")
             OneUiCardContainer {
                 OneUiToggleRow(
+                    title = "Scene-aware tone",
+                    subtitle = "Adjusts contrast, color and sharpness after burst capture",
+                    checked = settings.sceneAwareTone,
+                    onCheckedChange = { onSettingsChanged(settings.copy(sceneAwareTone = it)) }
+                )
+
+                OneUiDividerLine()
+
+                OneUiToggleRow(
                     title = "Keep unenhanced originals",
                     subtitle = "Save original shot for instant Before/After Compare in the gallery viewer",
                     checked = settings.keepUnenhancedOriginals,
@@ -320,7 +329,7 @@ fun SettingsScreen(
 
                 OneUiInfoRow(
                     title = "About Camera",
-                    subtitle = "Priestemra v2.8.0 (Burst Refinement & UI Polish)",
+                    subtitle = "Priestemra v2.9.0 (Tile Burst, EXIF & Adaptive UI)",
                 )
 
                 if (deviceProfile != null) {

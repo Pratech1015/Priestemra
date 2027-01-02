@@ -6,6 +6,7 @@ import kotlin.math.abs
 /** Full-resolution burst fusion and finishing. Works in bands to stay within small heaps. */
 object BurstFusion {
     private const val BAND = 128
+    private const val TILE = 256
 
     private fun luma(p: Int) = (77 * (p shr 16 and 255) + 150 * (p shr 8 and 255) + 29 * (p and 255)) shr 8
 
@@ -56,8 +57,11 @@ object BurstFusion {
         val w = ref.width
         val h = ref.height
         val same = listOf(ref) + frames.filter { it.width == w && it.height == h }
-        val best = same.maxByOrNull { sharpness(it) } ?: ref
-        val usable = same.filter { it !== best }
+        val scores = same.associateWith { sharpness(it) }
+        val best = same.maxByOrNull { scores.getValue(it) } ?: ref
+        // Drop clearly blurred frames; night shots get more slack because noise skews the score
+        val minimum = scores.getValue(best) * (if (night) 0.45 else 0.6)
+        val usable = same.filter { it !== best && scores.getValue(it) >= minimum }
             .map { it to align(best, it) }
             .filter { it.second.third < 24f }
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -74,22 +78,39 @@ object BurstFusion {
             val total = IntArray(n) { 256 }
             for ((sec, shift) in usable) {
                 val (dx, dy, _) = shift
-                val y0 = maxOf(top, -dy)
-                val y1 = minOf(top + rows, h - dy)
-                val x0 = maxOf(0, -dx)
-                val cw = minOf(w, w - dx) - x0
-                if (y1 <= y0 || cw <= 0) continue
-                sec.getPixels(other, 0, w, x0 + dx, y0 + dy, cw, y1 - y0)
-                for (y in y0 until y1) for (x in 0 until cw) {
-                    val i = (y - top) * w + x + x0
-                    val p = other[(y - y0) * w + x]
-                    val diff = abs(luma(p) - luma(base[i]))
-                    if (diff >= limit) continue
-                    val k = 256 * (limit - diff) / limit
-                    r[i] += (p shr 16 and 255) * k
-                    g[i] += (p shr 8 and 255) * k
-                    b[i] += (p and 255) * k
-                    total[i] += k
+                // Refine alignment tile by tile to follow slight rotation and local movement
+                for (tx in 0 until w step TILE) {
+                    val left = maxOf(tx, -dx)
+                    val right = minOf(tx + TILE, w, w - dx)
+                    val high = maxOf(top, -dy)
+                    val low = minOf(top + rows, h - dy)
+                    val tw = right - left
+                    val th = low - high
+                    if (tw < 16 || th < 16) continue
+                    val local = search(
+                        gray(best, left, high, tw, th), gray(sec, left + dx, high + dy, tw, th),
+                        tw, th, 0, 0, 3
+                    )
+                    if (local.third >= 20f) continue
+                    val sx = dx + local.first
+                    val sy = dy + local.second
+                    val x0 = maxOf(left, -sx)
+                    val cw = minOf(right, w - sx) - x0
+                    val y0 = maxOf(high, -sy)
+                    val y1 = minOf(low, h - sy)
+                    if (cw <= 0 || y1 <= y0) continue
+                    sec.getPixels(other, 0, w, x0 + sx, y0 + sy, cw, y1 - y0)
+                    for (y in y0 until y1) for (x in 0 until cw) {
+                        val i = (y - top) * w + x + x0
+                        val p = other[(y - y0) * w + x]
+                        val diff = abs(luma(p) - luma(base[i]))
+                        if (diff >= limit) continue
+                        val k = 256 * (limit - diff) / limit
+                        r[i] += (p shr 16 and 255) * k
+                        g[i] += (p shr 8 and 255) * k
+                        b[i] += (p and 255) * k
+                        total[i] += k
+                    }
                 }
             }
             for (i in 0 until n) base[i] = (255 shl 24) or
@@ -168,7 +189,10 @@ object BurstFusion {
                     }
                 }
                 val edge = l - lumaSum / 4
-                val sharp = if (abs(edge) > 3) (edge * 0.6f).coerceIn(-16f, 16f) else 0f
+                // Go easier on likely skin so pores and noise are not exaggerated
+                val skin = cr > cg && cg > cb && cr - cb in (15 * n)..(110 * n)
+                val strength = if (skin) 0.25f else 0.6f
+                val sharp = if (abs(edge) > 3) (edge * strength).coerceIn(-16f, 16f) else 0f
                 val m = luma(local[y * w + x])
                 val clarity = ((l - m) * 0.12f).coerceIn(-10f, 10f)
                 val dark = 1f - m / 255f

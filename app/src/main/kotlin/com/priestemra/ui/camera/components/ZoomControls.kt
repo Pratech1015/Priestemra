@@ -1,10 +1,16 @@
 package com.priestemra.ui.camera.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
-import com.priestemra.ui.theme.SamsungBlack
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -21,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.priestemra.ui.theme.SamsungBlack
 import com.priestemra.ui.theme.SamsungOverlay
 import com.priestemra.ui.theme.SamsungWhite
 import com.priestemra.ui.theme.SamsungYellow
@@ -41,12 +48,17 @@ fun ZoomControls(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        if (isCustomZoom) {
+        AnimatedVisibility(
+            visible = isCustomZoom,
+            enter = fadeIn(spring(stiffness = Spring.StiffnessMedium)) + scaleIn(initialScale = 0.8f),
+            exit = fadeOut() + scaleOut(targetScale = 0.8f)
+        ) {
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(SamsungOverlay)
-                    .padding(horizontal = 10.dp, vertical = 3.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xB3151517))
+                    .border(0.75.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
             ) {
                 Text(
                     text = String.format(Locale.US, "%.1f×", currentZoom),
@@ -59,8 +71,9 @@ fun ZoomControls(
 
         Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(24.dp))
-                .background(SamsungOverlay)
+                .clip(RoundedCornerShape(26.dp))
+                .background(Color(0x99161618))
+                .border(0.75.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(26.dp))
                 .padding(horizontal = 6.dp, vertical = 4.dp),
             contentAlignment = Alignment.Center
         ) {

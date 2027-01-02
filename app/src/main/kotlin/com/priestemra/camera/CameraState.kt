@@ -130,7 +130,8 @@ data class CameraSettings(
     val swipeToFlipCamera: Boolean = true,
     val hapticFeedback: Boolean = true,
     val autoCheckUpdates: Boolean = true,
-    val keepUnenhancedOriginals: Boolean = true
+    val keepUnenhancedOriginals: Boolean = true,
+    val sceneAwareTone: Boolean = true
 )
 
 data class CameraUiState(

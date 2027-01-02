@@ -570,6 +570,7 @@ class CameraManager(private val context: Context) {
         enableWatermark: Boolean,
         enableShutterSound: Boolean = false,
         keepUnenhancedOriginals: Boolean = true,
+        sceneAwareTone: Boolean = true,
         onInstantSaved: (uri: Uri, willEnhanceInBackground: Boolean, originalPath: String?, plan: CapturePlan?) -> Unit,
         onEnhancementComplete: (uri: Uri, wasAiReconstructed: Boolean, pipelineNote: String?) -> Unit
     ) {
@@ -668,6 +669,7 @@ class CameraManager(private val context: Context) {
                                         mode = mode,
                                         plan = plan,
                                         burstFiles = burstFiles,
+                                        sceneAwareTone = sceneAwareTone,
                                         bracketFrames = bracketFrames,
                                         filter = filter,
                                         filterIntensity = filterIntensity,
@@ -1030,6 +1032,7 @@ class CameraManager(private val context: Context) {
     }
 
     private fun processAndReplaceInPlace(
+        sceneAwareTone: Boolean,
         targetUri: Uri,
         rawFile: File,
         rotationDegrees: Int,
@@ -1050,9 +1053,9 @@ class CameraManager(private val context: Context) {
         try {
             var bitmap = decodeSafeBitmap(rawFile, maxLongEdge = 2560)
             var needsFinish = false
-            rawFile.delete()
 
             if (bitmap == null) {
+                rawFile.delete()
                 burstFiles.forEach { it.delete() }
                 bracketFrames.forEach { it.file.delete() }
                 ContextCompat.getMainExecutor(context).execute {
@@ -1142,7 +1145,7 @@ class CameraManager(private val context: Context) {
             }
 
             // Finish once, after HDR, so every exposure is merged from unprocessed pixels
-            if (needsFinish) {
+            if (needsFinish && sceneAwareTone) {
                 try {
                     val finished = BurstFusion.finish(bitmap, mode == CameraMode.NIGHT)
                     bitmap.recycle()
@@ -1274,8 +1277,10 @@ class CameraManager(private val context: Context) {
                 bitmap,
                 wasAiReconstructed,
                 pipelineDetail,
-                highEfficiencyPictures
+                highEfficiencyPictures,
+                exifSource = rawFile
             )
+            rawFile.delete()
             bitmap.recycle()
             if (!savedProcessedOutput) {
                 pipelineDetail = if (highEfficiencyPictures) {
@@ -1304,12 +1309,33 @@ class CameraManager(private val context: Context) {
         }
     }
 
+    /** Carries capture metadata over; location is copied only if the camera recorded it. */
+    private fun copyExif(source: File, target: File) {
+        try {
+            val from = android.media.ExifInterface(source.absolutePath)
+            val to = android.media.ExifInterface(target.absolutePath)
+            listOf(
+                "DateTime", "DateTimeOriginal", "DateTimeDigitized", "SubSecTimeOriginal",
+                "OffsetTimeOriginal", "Make", "Model", "FocalLength", "FocalLengthIn35mmFilm",
+                "FNumber", "ExposureTime", "ISOSpeedRatings", "ExposureBiasValue", "Flash",
+                "WhiteBalance", "GPSLatitude", "GPSLatitudeRef", "GPSLongitude",
+                "GPSLongitudeRef", "GPSAltitude", "GPSAltitudeRef", "GPSTimeStamp", "GPSDateStamp"
+            ).forEach { tag -> from.getAttribute(tag)?.let { to.setAttribute(tag, it) } }
+            // Pixels are already rotated upright
+            to.setAttribute(android.media.ExifInterface.TAG_ORIENTATION, "1")
+            to.saveAttributes()
+        } catch (t: Throwable) {
+            Log.w(TAG, "EXIF copy skipped: ${t.message}")
+        }
+    }
+
     private fun replaceBitmapInMediaStore(
         uri: Uri,
         bitmap: Bitmap,
         wasAiReconstructed: Boolean = false,
         pipelineDetail: String = "",
-        highEfficiencyPictures: Boolean = false
+        highEfficiencyPictures: Boolean = false,
+        exifSource: File? = null
     ): Boolean {
         var staged: File? = null
         try {
@@ -1328,6 +1354,7 @@ class CameraManager(private val context: Context) {
                     out.flush()
                 }
             }
+            if (!highEfficiencyPictures && exifSource?.exists() == true) copyExif(exifSource, stagedFile)
             if (!highEfficiencyPictures && (wasAiReconstructed || pipelineDetail.isNotEmpty())) {
                 try {
                     val exif = android.media.ExifInterface(stagedFile.absolutePath)

@@ -31,7 +31,8 @@ class SettingsRepository(context: Context) {
             swipeToFlipCamera = prefs.getBoolean(KEY_SWIPE_FLIP, true),
             hapticFeedback = prefs.getBoolean(KEY_HAPTIC_FEEDBACK, true),
             autoCheckUpdates = prefs.getBoolean(KEY_AUTO_UPDATE, true),
-            keepUnenhancedOriginals = prefs.getBoolean(KEY_KEEP_ORIGINALS, true)
+            keepUnenhancedOriginals = prefs.getBoolean(KEY_KEEP_ORIGINALS, true),
+            sceneAwareTone = prefs.getBoolean("scene_aware_tone", true)
         )
     }
 
@@ -51,6 +52,7 @@ class SettingsRepository(context: Context) {
             .putBoolean(KEY_HAPTIC_FEEDBACK, settings.hapticFeedback)
             .putBoolean(KEY_AUTO_UPDATE, settings.autoCheckUpdates)
             .putBoolean(KEY_KEEP_ORIGINALS, settings.keepUnenhancedOriginals)
+            .putBoolean("scene_aware_tone", settings.sceneAwareTone)
             .apply()
     }
 
